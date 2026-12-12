@@ -11,8 +11,10 @@
  * to prove a test fails there) with the rest of the engine stubbed out; its packets go to a socket
  * pair, read back here. process_setd and load_player_name are the real ones.
  *
- * Two kinds of test:
+ * Three kinds of test:
  *   - the engine's answers, one per rule;
+ *   - LMS's play commands reaching the output (A PAUSE LEAVES THE DEVICE ALONE): the real
+ *     process_strm, its calls to ca_lms_strm recorded;
  *   - a model of LMS 9.1's side (lms_*), from the source in the ledger's §A3 TWO NAMES IN FLIGHT
  *     LOOP: at a (re)connect LMS sends the name query, and a rename it held while the player played
  *     goes out with it; an empty answer makes LMS send its own name (playerSettingsFrame); a name
@@ -70,6 +72,15 @@ bool output_flush_streaming(void) { return false; }
 void set_volume(unsigned left, unsigned right) {}
 void _ca_open(void) {}
 void ca_report_format(void) {}
+static struct { char cmd; unsigned interval; output_state state; } strms[8]; // LMS's commands, as the output heard them
+static int nstrms;
+void ca_lms_strm(char cmd, unsigned interval) {
+	if (nstrms < 8) {
+		strms[nstrms].cmd = cmd;
+		strms[nstrms].interval = interval;
+		strms[nstrms++].state = output.state;
+	}
+}
 
 // ---- harness ----
 
@@ -1030,6 +1041,48 @@ static void test_ask_uuid_no_answer(void) {
 
 struct test { const char *name; void (*run)(void); };
 
+// ---- LMS's play commands, as the output hears them (A PAUSE LEAVES THE DEVICE ALONE) ----
+
+static void strm(char command, u32_t replay_gain) {
+	struct strm_packet p;
+	memset(&p, 0, sizeof(p));
+	memcpy(p.opcode, "strm", 4);
+	p.command = command;
+	p.autostart = '1';
+	p.format = 'f';
+	p.pcm_sample_size = p.pcm_sample_rate = p.pcm_channels = p.pcm_endianness = '?';
+	p.transition_type = '0';
+	packN(&p.replay_gain, replay_gain);
+	process_strm((u8_t *)&p, sizeof(p));
+}
+
+// pins: LMS's pause, stop, resume and stream each reach the output once, after the engine has acted on
+// them (a pause or a stop before the device's level is put back), with a synced player's pause told
+// from LMS's by its interval; no other strm does
+static void test_strm_reaches_the_output(void) {
+	static struct buffer buffers[2];
+	static const struct { char command; u32_t replay_gain; } sent[] = {
+		{ 't', 0 }, { 's', 0 }, { 'p', 0 }, { 'u', 0 }, { 'p', 100 }, { 'a', 100 }, { 'q', 0 }, { 'f', 0 } };
+	static const struct { char cmd; unsigned interval; output_state state; } want[] = {
+		{ 's', 0, OUTPUT_RUNNING }, { 'p', 0, OUTPUT_STOPPED }, { 'u', 0, OUTPUT_RUNNING }, { 'p', 100, OUTPUT_PAUSE_FRAMES },
+		{ 'q', 0, OUTPUT_SKIP_FRAMES } };
+	int n = sizeof(want) / sizeof(want[0]);
+	streambuf = &buffers[0];
+	outputbuf = &buffers[1];
+	mutex_create(streambuf->mutex);
+	mutex_create(outputbuf->mutex);
+	slimproto_ip = inet_addr(SERVER_A);
+	output.state = OUTPUT_RUNNING;
+	for (unsigned i = 0; i < sizeof(sent) / sizeof(sent[0]); i++) strm(sent[i].command, sent[i].replay_gain);
+	CHECK(nstrms == n, "%d commands reached the output, not %d", nstrms, n);
+	for (int i = 0; i < n && i < nstrms; i++) {
+		CHECK(strms[i].cmd == want[i].cmd && strms[i].interval == want[i].interval, "command %d: '%c' %u, not '%c' %u", i,
+			  strms[i].cmd, strms[i].interval, want[i].cmd, want[i].interval);
+		CHECK(strms[i].state == want[i].state, "'%c': the output was in state %d, not %d", strms[i].cmd, strms[i].state,
+			  want[i].state);
+	}
+}
+
 static const struct test tests[] = {
 	{ "a new player offers its -n name and stores LMS's with its server", test_new_player },
 	{ "the server that named it gets the empty answer", test_same_server },
@@ -1079,6 +1132,7 @@ static const struct test tests[] = {
 	{ "LMS's discovery reply gives the UUID", test_parse_reply },
 	{ "the UUID is asked of the server's own address", test_ask_uuid },
 	{ "a server that does not answer gives no UUID within 500 ms", test_ask_uuid_no_answer },
+	{ "LMS's pause, stop, resume and stream reach the output", test_strm_reaches_the_output },
 };
 
 int main(int argc, char **argv) {

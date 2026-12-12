@@ -753,6 +753,7 @@ void output_init_coreaudio(log_level level, const char *device, unsigned output_
 void output_close_coreaudio(void);
 void _ca_open(void);
 void ca_report_format(void);
+void ca_lms_strm(char cmd, unsigned interval);
 #endif
 
 // output_pulse.c

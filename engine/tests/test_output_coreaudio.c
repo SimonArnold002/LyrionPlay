@@ -24,7 +24,8 @@
  *     control on a device with two (chan_volume).
  *
  * Two kinds of test:
- *   - named tests, one per behaviour or past finding;
+ *   - named tests, one per behaviour or past finding; those of A PAUSE LEAVES THE DEVICE ALONE ("pause:")
+ *     play LMS 9.2's own volume code, modelled here, and the agent against the engine;
  *   - the scenario matrix ("matrix"): every combination of the last track, the gap, the next track,
  *     when the decoder finds it, an interruption, a rate delay and a gapless follower, played
  *     through LMS's strm commands as slimproto.c runs them, with every frame the device got checked
@@ -37,9 +38,12 @@
  * Each test, and each scenario, runs in its own child process, so no state leaks between them and
  * a hang is caught by a timeout instead of stopping the suite. Prints one line per test and a
  * summary line; exits 0 only if every test passed. `./test_output_coreaudio <words>` runs the
- * tests whose name contains them; `MATRIX_ONE=<n> VERBOSE=1 ./test_output_coreaudio matrix` replays
+ * tests whose name contains them, `./test_output_coreaudio -<name>` all but the one of that name
+ * (`-matrix`: all but the long matrix); `MATRIX_ONE=<n> VERBOSE=1 ./test_output_coreaudio matrix` replays
  * one scenario with the engine's log and the device's frames; `MATRIX_SIG=<dir>` writes every
- * scenario's frames, to diff two builds (write_sig).
+ * scenario's frames, to diff two builds (write_sig). "pause: matrix" is the pause tests' own (pm_run);
+ * `PAUSE_DIFF=<dir>` writes its scenarios' device calls instead of running the tests, to compare two
+ * engines (scripts/tests/diff_pause_volume.sh).
  *
  * Anti-run, to see a new test fail on the code before a fix (from engine/, into another file so
  * the suite's own binary is left alone):
@@ -104,6 +108,14 @@ static int fake_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(vo
 #define OCA_SOURCE "../output_coreaudio.c"
 #endif
 #include OCA_SOURCE
+
+#ifndef LMS_STEADY_NS                      // an engine from before A PAUSE LEAVES THE DEVICE ALONE
+#define OLD_ENGINE 1
+static void (*old_engine_strm)(char cmd, unsigned interval); // the pause differential's: what the new engine does then (em_strm)
+void ca_lms_strm(char cmd, unsigned interval) { if (old_engine_strm) old_engine_strm(cmd, interval); }
+#else
+#define OLD_ENGINE 0
+#endif
 
 #undef sleep
 #undef usleep
@@ -207,6 +219,7 @@ typedef struct {
 	Float32 step;               // levels move in steps of this many dB (0: exact)
 	bool mute_ctl;
 	UInt32 mute;
+	bool user_muted;            // muted by the user (the Mac's mute key), and not written since
 	unsigned vol_writes;        // level and mute writes (VolumeDecibels, VolumeScalar, Mute)
 	bool virt_float32;          // the stream's virtual format is 32-bit float
 	AudioStreamBasicDescription phys;
@@ -526,9 +539,31 @@ static OSStatus fake_GetPropertyData(AudioObjectID obj, const AudioObjectPropert
 	return st;
 }
 
+// every call made to a device, and every volume report, in order (the pause tests' differential run)
+static char calls[1 << 16];
+static size_t ncalls;
+static pthread_mutex_t calls_lock = PTHREAD_MUTEX_INITIALIZER;
+static void called(const char *fmt, ...) {
+	char line[160];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (getenv("VERBOSE") && atoi(getenv("VERBOSE")) > 1) fprintf(stderr, "             | %s\n", line);
+	pthread_mutex_lock(&calls_lock);
+	int n = snprintf(calls + ncalls, sizeof(calls) - ncalls, "%s\n", line);
+	if (ncalls + n < sizeof(calls)) ncalls += n;
+	pthread_mutex_unlock(&calls_lock);
+}
+
 // called once, from inside the next level change on a device, before it lands: lets a test have
 // something else happen in the middle of one (another thread's audg, say)
 static void (*during_next_level_change)(void);
+static float level_being_set;              // as it runs: the dB the device is being given
+// how long a device takes to be given a volume or a mute (0: no time). Measured 2026-12-11 on an M3's
+// own speakers: 3 to 8 ms, on the thread that then handles LMS's next level (the pause tests)
+static unsigned level_takes_ms;
+static void level_takes_its_time(void);
 // the same, inside the next rate change (a USB DAC relocking, while the open is unlocked)
 static void (*during_next_rate_change)(void);
 
@@ -541,6 +576,7 @@ static OSStatus fake_SetPropertyData(AudioObjectID obj, const AudioObjectPropert
 	if (a->mSelector == kAudioDevicePropertyVolumeDecibels && during_next_level_change) {
 		void (*hook)(void) = during_next_level_change;
 		during_next_level_change = NULL;
+		level_being_set = *(const Float32 *)data;
 		hook();
 	}
 	if (a->mSelector == kAudioDevicePropertyNominalSampleRate && during_next_rate_change) {
@@ -557,24 +593,30 @@ static OSStatus fake_SetPropertyData(AudioObjectID obj, const AudioObjectPropert
 	case kAudioDevicePropertyNominalSampleRate:
 		if (d->refuse_rate) st = kAudioHardwareIllegalOperationError;
 		else if (d->rate != *(const Float64 *)data) { d->rate = *(const Float64 *)data; d->rate_changes++; }
+		called("rate %.0f", d->rate);
 		break;
 	case kAudioDevicePropertyHogMode:
 		// the value passed is ignored: free -> this process, this process -> free, another -> unchanged
 		if (d->hog == -1) { d->hog = getpid(); d->hog_taken++; }
 		else if (d->hog == getpid()) d->hog = -1;
+		called("%s", d->hog == -1 ? "let go" : "taken");
 		break;
 	case kAudioDevicePropertyVolumeDecibels:
 		d->db = quantise(d, *(const Float32 *)data);
+		called("dB %.3f, at %.3f", *(const Float32 *)data, d->db);
 		d->vol_writes++;
 		changed = kAudioDevicePropertyVolumeScalar;
 		break;
 	case kAudioDevicePropertyVolumeScalar:
 		d->db = quantise(d, d->db_min + *(const Float32 *)data * (d->db_max - d->db_min));
+		called("scalar %.4f, at %.3f", *(const Float32 *)data, d->db);
 		d->vol_writes++;
 		changed = kAudioDevicePropertyVolumeScalar;
 		break;
 	case kAudioDevicePropertyMute:
 		d->mute = *(const UInt32 *)data;
+		d->user_muted = false;
+		called("mute %u", d->mute);
 		d->vol_writes++;
 		changed = kAudioDevicePropertyMute;
 		break;
@@ -587,6 +629,7 @@ static OSStatus fake_SetPropertyData(AudioObjectID obj, const AudioObjectPropert
 		st = kAudioHardwareUnknownPropertyError;
 	}
 	pthread_mutex_unlock(&hal);
+	if (changed && level_takes_ms) level_takes_its_time();
 	if (changed) notify(d->id, changed);
 	return st;
 }
@@ -624,12 +667,14 @@ static OSStatus fake_DeviceStart(AudioObjectID obj, AudioDeviceIOProcID id) {
 		during_next_start = NULL;
 		hook();
 	}
+	called("started");
 	d->started++;
 	atomic_fetch_add(&device_starts, 1);
 	return noErr;
 }
 static OSStatus fake_DeviceStop(AudioObjectID obj, AudioDeviceIOProcID id) {
 	fdev *d = dev_by_id(obj);
+	called("stopped");
 	if (d && d->started) d->started--;
 	return noErr;
 }
@@ -646,6 +691,7 @@ static void user_set_db(fdev *d, Float32 db) {
 static void user_set_mute(fdev *d, UInt32 m) {
 	pthread_mutex_lock(&hal);
 	d->mute = m;
+	d->user_muted = m != 0;
 	pthread_mutex_unlock(&hal);
 	notify(d->id, kAudioDevicePropertyMute);
 }
@@ -653,19 +699,25 @@ static void user_set_mute(fdev *d, UInt32 m) {
 // --- clock, sleeps, stdout, threads
 
 static _Atomic uint64_t clock_offset;
+static uint64_t clock_stopped;             // the pause tests: the time it was stopped at; advance_ms moves it on
 // a test's hook, run once by the next clock read on the thread that armed it, after the time is
 // read: what lands between the engine reading the time and its next step
 typedef void (*clock_hook_fn)(void);
 static _Atomic(clock_hook_fn) during_next_clock_read;
 static pthread_t clock_hook_thread;
 static uint64_t fake_clock_ns(clockid_t c) {
-	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + atomic_load(&clock_offset);
+	uint64_t now = (clock_stopped ? clock_stopped : clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) + atomic_load(&clock_offset);
 	clock_hook_fn hook = atomic_load(&during_next_clock_read);
 	if (hook && pthread_equal(pthread_self(), clock_hook_thread) &&
 		atomic_compare_exchange_strong(&during_next_clock_read, &hook, NULL)) hook();
 	return now;
 }
 static void advance_ms(unsigned ms) { atomic_fetch_add(&clock_offset, (uint64_t)ms * 1000000); }
+static uint64_t vt;                        // the pause tests' clock, ms: LMS's, and the engine's with it
+static void level_takes_its_time(void) {
+	vt += level_takes_ms;
+	advance_ms(level_takes_ms);
+}
 
 // the engine's sleeps are recorded, and taken 500 times faster
 static pthread_mutex_t sleeplock = PTHREAD_MUTEX_INITIALIZER;
@@ -809,6 +861,7 @@ static int counting_write(frames_t f, bool silence, s32_t gl, s32_t gr, u8_t fla
 // sets user_rates; without it output_init_common asks the device (test_open), and exits if it is
 // absent, so a test that starts with the device away passes the rates as -r would. The level is
 // unity, as after LMS's first audg at 100%: until one comes it is 0 (memset).
+static bool start_idle;
 static void start(const char *uid, const char *params, unsigned idle, bool hw, bool linear) {
 	static char p[32];
 	static unsigned rates[MAX_SUPPORTED_SAMPLERATES];
@@ -828,6 +881,9 @@ static void start(const char *uid, const char *params, unsigned idle, bool hw, b
 		user_rates = true;
 	}
 	output_init_coreaudio(lINFO, uid, OUTPUTBUF_SIZE, p, rates, start_rate_delay, idle, hw, linear);
+	// the tests from before A PAUSE LEAVES THE DEVICE ALONE send LMS's levels as for a player that
+	// plays; the pause tests start as the engine does, with nothing streamed (start_idle)
+	if (!start_idle) ca_lms_strm('s', 0);
 	LOCK;
 	output.gainL = output.gainR = FIXED_ONE;
 	engine_write = output.write_cb;
@@ -939,10 +995,12 @@ static void strm_q(void) {
 	for (unsigned t = 1; t <= ntrk; t++) if (trk[t].played < trk[t].target) trk[t].flushed = true;
 	UNLOCK;
 	decoder_done = true;
+	ca_lms_strm('q', 0);                  // process_strm
 }
 
 // strm s (slimproto.c:344-395, its part for the output); threshold in tenths of a second
 static void strm_s(unsigned threshold) {
+	ca_lms_strm('s', 0);
 	LOCK;
 	output.threshold = threshold;
 	output.next_replay_gain = 0;
@@ -969,6 +1027,7 @@ static void strm_p(void) {
 		output.stop_time = gettime_ms();
 	}
 	UNLOCK;
+	ca_lms_strm('p', 0);
 }
 
 // strm u: unpause, at once or at a time (a synced start) (slimproto.c:332-339)
@@ -977,6 +1036,7 @@ static void strm_u(u32_t jiffies) {
 	output.state = jiffies ? OUTPUT_START_AT : OUTPUT_RUNNING;
 	output.start_at = jiffies;
 	UNLOCK;
+	ca_lms_strm('u', 0);
 }
 
 // one turn of slimproto's loop for the output (slimproto.c:716-743): the reopen the IOProc asked
@@ -2708,6 +2768,1228 @@ static void a_play_after_a_stop_while_buffering_opens_at_its_own_rate(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A PAUSE LEAVES THE DEVICE ALONE (Simon, 2026-12-11: "stop LMS muting volume at pause/stop thats
+// all it has to do")
+//
+// LMS, as 9.1 keeps a player's volume: Client::volume and Squeezebox2::volume (each an audg), the
+// volume pref's change hook (Player.pm:75: a volume the user sets is sent twice, a fade's step once),
+// mixerCommand, fade_volume and mute, and StreamingController's _Stream, _Pause, _Resume, _Stop and
+// the sleep timer, each strm through the helpers above (process_strm's hooks, ca_lms_strm). And the
+// agent's VolumePush: the Mac's moves taken to LMS. All on vt, a clock of its own in ms, with the
+// engine's stopped and moved with it, so nothing depends on how fast the Mac runs the suite.
+
+// the first failure only: a check made at every level would bury it under the rest
+static bool no_checks;                     // the differential run: its device calls are what it is for
+#define PCHECK(cond, ...) do { if (!failed && !no_checks) CHECK(cond, __VA_ARGS__); } while (0)
+
+static struct {
+	double volume;                         // prefs volume: below 0, muted
+	bool mute;                             // prefs mute
+	bool temp;                             // a temporary volume: what a fade sets
+	double temp_volume;
+	bool fixed;                            // digitalVolumeControl 0
+	int balance;                           // -25..25; below 0 the right side is lower
+	enum { LMS_STOPPED, LMS_PLAYING, LMS_PAUSED } mode;
+	bool told;                             //   a pause: its strm p sent (a fade started meanwhile drops it)
+	bool fading;                           // fade_volume at work
+	double from, to, rate, at;             //   volumes; the rate is per ms
+	uint64_t began, step;
+	void (*faded)(void);
+	uint64_t moved;                        // when its volume or mute, or the device's level, was last changed by the user
+	double moved_from;                     //   and the volume before
+} lms;
+
+static fdev *dev;                          // the device being played to
+static char trail[4096];                   // what has happened, for a failure
+static bool loud_ok;                       // the device's own level was just moved by the user
+static unsigned mutes;                     // ms the device has been muted for
+
+static void said(const char *fmt, ...) {
+	char line[160];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	size_t n = strlen(trail);
+	if (n + strlen(line) + 32 < sizeof(trail)) snprintf(trail + n, sizeof(trail) - n, "%s%llu %s", n ? ", " : "", (unsigned long long)vt, line);
+	if (getenv("VERBOSE")) fprintf(stderr, "  %7llu ms: %s\n", (unsigned long long)vt, line);
+}
+
+static unsigned max_of(unsigned a, unsigned b) { return a > b ? a : b; }
+static float level_db(unsigned gain) { return gain ? 20 * log10f(gain / 65536.0f) : -INFINITY; }
+// what is heard: the device's own volume and what the samples carry
+static float heard_db(void) {
+	unsigned soft = max_of(output.gainL, output.gainR);
+	return dev->mute || !soft ? -INFINITY : dev->db + level_db(soft);
+}
+
+// Squeezebox2::getVolume with SqueezePlay's curve, then dBToFixed
+static unsigned lms_gain_of(double v) {
+	double db = v > 25 ? 37.0 / 75 * (v - 100) : 37.0 / 25 * v - 74, m = pow(10, db / 20);
+	if (v <= 0) return 0;
+	return db >= -30 && db <= 0 ? (unsigned)(m * 256 + 0.5) * 256 : (unsigned)(m * 65536 + 0.5);
+}
+static double lms_volume_now(void) { return lms.temp ? lms.temp_volume : lms.volume; }
+static unsigned lms_level(void) { return lms.fixed ? FIXED_ONE : lms_gain_of(lms_volume_now()); }
+
+// No louder than it was, or than LMS's level now is: a level, a strm or an open may never make a
+// blip. For a time after the user moves LMS's volume, no louder than that volume or the one before.
+// Where the device is where the Mac left it (put_lms_level's pair), LMS's level is its whole volume's.
+static void check_not_loud(float before, const char *what) {
+	float now = heard_db(), level = fmaxf(level_db(lms_level()), dev->db_min);
+	if (loud_ok || ca.linear_volume) return;    // -X: the device's level is a linear scalar, not LMS's dB
+	if (lms.moved && vt < lms.moved + 2000) {
+		level = fmaxf(level, fmaxf(level_db(lms_gain_of(fabs(lms.volume))), level_db(lms_gain_of(fabs(lms.moved_from)))));
+	}
+	if (lv.pair_valid) level += 0.8f;
+	PCHECK(now <= fmaxf(before, level) + 0.1f + dev->step, "%s: heard at %.1f dB, from %.1f dB with LMS at %.1f dB (%s)", what,
+		   now, before, level, trail);
+}
+
+// --- the differential's older engine (diff_pause_volume.sh): given the levels the new one is to put on
+// the device, by LMS's own commands (A PAUSE LEAVES THE DEVICE ALONE) and nothing else:
+// - at LMS's pause or stop, the level the device had before LMS's fade goes back on it;
+// - while LMS has it paused or stopped, LMS's 0 is not put on, nor the rest of a fade a stop came in;
+// - a resume's fade up is not put on until it reaches the device's level (or by a volume set, one going
+//   down, or LMS at 0);
+// - the first level put on after levels were kept off unmutes a muted device
+static struct {
+	bool on;                               // this run is the older engine's, in the differential
+	bool idle, fading_in, kept, tail, before_known;
+	unsigned l, r, lms, prev, before_l, before_r;
+	uint64_t at;                           // when LMS last sent a level (vt)
+} em;
+static void em_put(unsigned l, unsigned r) {   // the put-back: the device's level, LMS's last level unchanged
+	AudioDeviceID d;
+	LOCK;
+	ca.last_left = em.l = l;
+	ca.last_right = em.r = r;
+	d = ca.dev;
+	UNLOCK;
+	if (d == kAudioObjectUnknown) d = find_device(output.device);
+	if (d != kAudioObjectUnknown) apply_latest(d);
+}
+static void em_level(unsigned l, unsigned r) {
+	unsigned g = max_of(l, r), d = max_of(em.l, em.r);
+	bool twice = g == em.lms && vt == em.at;
+	if (twice || vt - em.at >= 150 || g > em.lms + em.lms / 50) em.tail = false;
+	em.lms = g;
+	em.at = vt;
+	if (em.fading_in && g > d && g - d <= d / 50) {
+		l = em.l;
+		r = em.r;
+		g = d;
+	}
+	if (em.fading_in && (g >= d || twice || !g || g + em.prev / 50 < em.prev)) em.fading_in = false;
+	if (em.fading_in || em.tail || (em.idle && !g && d)) {
+		em.prev = g;
+		em.kept = true;
+		atomic_store(&vrec.lms, g ? 1 : 0);   // set_volume's note of LMS's level, as the new engine's
+		return;
+	}
+	if (em.kept && atomic_load(&vrec.muted) == 1) lv.held_valid = false;
+	em.kept = false;
+	em.l = l;
+	em.r = r;
+	set_volume(l, r);
+}
+static void em_strm(char cmd, unsigned interval) {
+	if (cmd == 'p' && interval) return;
+	if (cmd == 's' || cmd == 'u') {
+		em.idle = em.tail = false;
+		em.before_known = false;
+		em.prev = em.lms;
+		em.fading_in = cmd == 'u' && em.prev < max_of(em.l, em.r);
+		return;
+	}
+	em.tail = !em.idle && vt - em.at < 150;
+	if (!em.idle && em.before_known && (em.before_l != em.l || em.before_r != em.r)) em_put(em.before_l, em.before_r);
+	em.idle = true;
+	em.fading_in = false;
+	em.before_known = false;
+}
+static void em_fade_starts(void) {         // LMS's pause or sleep timer: the level before its fade
+	em.before_known = true;
+	em.before_l = em.l;
+	em.before_r = em.r;
+}
+
+static void lms_audg(void) {
+	float before = heard_db();
+	unsigned g = lms_level(), l = lms.balance > 0 ? g * (25 - lms.balance) / 25 : g, r = lms.balance < 0 ? g * (25 + lms.balance) / 25 : g;
+	output.volume_fixed = lms.fixed;       // process_audg
+	if (em.on) em_level(l, r);
+	else set_volume(l, r);
+	if (!lms.fixed) check_not_loud(before, "a level from LMS");
+}
+
+static void lms_set_pref(double v);
+static void client_volume(double v, bool temp) { // Squeezebox2::volume
+	if (v > 100) v = 100;
+	if (v < 0 && !lms.mute) v = 0;
+	if (temp) {
+		lms.temp = true;
+		lms.temp_volume = v;
+	} else {
+		lms_set_pref(v);
+		lms.temp = false;
+	}
+	lms_audg();
+}
+static void lms_set_pref(double v) {
+	if (v == lms.volume) return;           // an unchanged pref runs no hook
+	lms.volume = v;
+	client_volume(v, false);
+}
+
+static void lms_fade_step(void) {          // Player::_fadeVolumeUpdate
+	void (*faded)(void) = lms.faded;
+	// the user changed the volume: Bug 9752, the callback is always called
+	if (lms.at && lms.at != lms_volume_now()) {
+		lms.fading = false;
+		if (faded) faded();
+		return;
+	}
+	lms.at = lms.from + (vt - lms.began) * lms.rate;
+	if (!lms.rate || (lms.rate < 0 && lms.at < lms.to) || (lms.rate > 0 && lms.at > lms.to)) {
+		client_volume(lms.to, true);
+		lms.fading = false;
+		if (faded) faded();
+	} else {
+		client_volume(lms.at, true);
+		lms.step = vt + 50;
+	}
+}
+// Player::fade_volume, over ms (below 0, down)
+static void lms_fade(double ms, void (*faded)(void)) {
+	double now = fabs(lms_volume_now()), saved = fabs(lms.volume), v = ms < 0 && now < saved ? now : saved;
+	lms.fading = true;
+	lms.from = ms > 0 ? 0 : v;
+	lms.to = ms > 0 ? v : 0;
+	lms.rate = v / ms;
+	lms.began = vt;
+	lms.faded = faded;
+	if (!lms.rate) {
+		lms.at = 0;
+		lms_fade_step();
+		return;
+	}
+	lms.at = lms.from + 0.001 * lms.rate;  // 1 us in, as the first step's own clock read is
+	client_volume(lms.at, true);
+	lms.step = vt + 50;
+}
+
+static void lms_volume(double v);
+static void lms_muting(bool on);
+
+// VolumePush.command, for each of the Mac's moves the engine reported
+static void volume_push(void) {
+	for (unsigned i = 0; i < nreports; i++) {
+		float db;
+		int muted, level, moved;
+		if (sscanf(reports[i], "lyrionplay:volume %f %d %d %d", &db, &muted, &level, &moved) != 4) continue;
+		if (muted) lms_muting(true);
+		else if (level != 1 && !moved && lms.volume < 0) lms_muting(false);
+		else lms_volume(agent_volume(db));
+	}
+	nreports = 0;
+}
+
+// one turn of slimproto's loop; the IOProc's reopen for an output gone off, and the monitor's for
+// one come on (gated here, so it lands at one point of the clock)
+static void slimproto_turn(void) {
+	controller();
+	if (dev->present && device_open() == (output_state_now() == OUTPUT_OFF)) {
+		float before = heard_db();
+		reopen();
+		check_not_loud(before, "the device opened");
+	}
+}
+
+static void run_ms(unsigned ms) {
+	static uint64_t last;
+	for (uint64_t end = vt + ms; vt < end; ) {
+		last = vt++;
+		advance_ms(1);
+		if (lms.fading && vt >= lms.step) lms_fade_step();
+		volume_push();
+		loud_ok = false;
+		if (vt / 100 != last / 100) slimproto_turn();
+		if (dev->mute && !dev->user_muted) mutes++;   // the user's own mute is not the engine's
+	}
+}
+
+// --- what a user, or a controller, does in LMS
+
+static void lms_moved(void) {
+	lms.moved = vt ? vt : 1;
+	lms.moved_from = lms.volume;
+}
+static void lms_connects(void) {           // Slimproto.pm's hello: its volume, or a fade's temporary one
+	client_volume(lms_volume_now(), lms.temp);
+}
+static void lms_volume(double v) {         // mixer volume N
+	double old = lms.volume;
+	lms_moved();
+	if (lms.mute) {
+		lms.mute = false;
+		old = 0;
+	}
+	if (lms.temp && lms.temp_volume == 0 && old > 0) lms_set_pref(v);
+	else client_volume(v, false);
+}
+static void lms_muted(void) {              // Player::mute
+	double v = lms.volume;
+	if (v < 0 && lms.mute) {
+		client_volume(0, false);
+	} else {
+		v = -v;
+		client_volume(v, false);
+	}
+	lms_set_pref(v);
+}
+static void lms_muting(bool on) {          // mixer muting 0|1
+	if (on == lms.mute) return;
+	lms_moved();
+	lms.mute = on;
+	lms_fade(on ? -312.5 : 312.5, lms_muted);
+}
+static void output_runs(void) {            // strm u, or a track started
+	decoder_done = false;
+	strm_u(0);
+}
+static void lms_play(void) {               // a track from stopped: _Stream, then Squeezebox::play
+	strm_q();
+	lms.mode = LMS_STOPPED;
+	client_volume(fabs(lms.volume), false);
+	strm_s(0);
+	lms.mode = LMS_PLAYING;
+	client_volume(lms_volume_now(), lms.temp);
+	output_runs();
+}
+static void lms_next_track(void) {         // the next one, gapless: Squeezebox::play only
+	if (lms.mode == LMS_PLAYING) client_volume(lms_volume_now(), lms.temp);
+}
+static void lms_paused(void) {
+	if (lms.mode == LMS_PAUSED) {
+		lms.told = true;
+		strm_p();
+	}
+}
+static void lms_pauses(void) {             // _Pause
+	if (lms.mode != LMS_PLAYING) return;
+	lms.mode = LMS_PAUSED;
+	lms.told = false;
+	em_fade_starts();
+	lms_fade(-312.5, lms_paused);
+}
+static void lms_resumes(void) {            // _Resume
+	if (lms.mode != LMS_PAUSED) return;
+	lms.mode = LMS_PLAYING;
+	client_volume(0, true);
+	if (lms.volume > 0 && !lms.fixed && !ca.fixed) {   // Fixed: LMS's level is never heard (FIXED HOLDS THE LMS VOLUME)
+		// a DAC with no mute control: LMS's 0 on it is its minimum (MUTE HAS A WRITER ONLY WITHOUT A MUTE CONTROL)
+		PCHECK(isinf(heard_db()) || (!dev->mute_ctl && heard_db() <= dev->db_min + 0.1f), "a resume starts at %.1f dB, not "
+			   "silent (%s)", heard_db(), trail);
+	}
+	output_runs();
+	lms_fade(312.5, NULL);
+}
+static void lms_stops(void) {
+	lms.mode = LMS_STOPPED;
+	strm_q();
+}
+static void lms_powers_off(void) {         // power 0, after a stop: aude
+	LOCK;
+	output.state = OUTPUT_OFF;
+	UNLOCK;
+}
+static void lms_sleeps(unsigned ms) {      // _sleepStartFade, then _sleepPowerOff
+	if (lms.mode != LMS_PLAYING) return;
+	em_fade_starts();
+	lms_fade(-(double)ms, NULL);
+	run_ms(ms);                            // the fade ends as the power-off comes (sleepCommand)
+	lms_stops();
+	lms_powers_off();
+}
+
+// the Mac's volume keys and slider; the slider unmutes
+static void mac_level(float db) {
+	loud_ok = true;
+	lms_moved();
+	if (dev->mute_ctl && dev->mute) {
+		pthread_mutex_lock(&hal);
+		dev->mute = 0;
+		dev->user_muted = false;
+		dev->db = quantise(dev, db);
+		pthread_mutex_unlock(&hal);
+		notify(dev->id, kAudioDevicePropertyMute);
+		notify(dev->id, kAudioDevicePropertyVolumeScalar);
+	} else {
+		user_set_db(dev, db);
+	}
+}
+static void mac_mute(bool on) {
+	loud_ok = true;
+	lms_moved();
+	user_set_mute(dev, on);
+}
+
+// a player at LMS volume `volume` (below 0, muted), on `d`: the output on, nothing sent yet; the engine
+// starts as it does, with nothing streamed
+static void lms_player_on(fdev *d, const char *params, double volume, bool hw, bool linear) {
+	dev = d;
+	clock_stopped = fake_clock_ns(CLOCK_UPTIME_RAW);
+	gate_monitor = true;
+	start_idle = true;
+	lms.volume = volume;
+	lms.mute = volume < 0;
+	start(d->uid, params, IDLE_MS, hw, linear);
+	LOCK;                                     // with -C it starts off, with the device closed
+	output.state = OUTPUT_STOPPED;
+	output.stop_time = gettime_ms();
+	_ca_open();
+	UNLOCK;
+}
+static void lms_player(fdev *d, const char *params, double volume) { lms_player_on(d, params, volume, true, false); }
+// the player connected, at its volume, and playing
+static void lms_player_plays(fdev *d, const char *params, double volume) {
+	lms_player(d, params, volume);
+	lms_connects();
+	run_ms(100);
+	lms_play();
+	run_ms(1000);
+}
+
+// What is heard is LMS's level: within the device's steps; within LMS's steps where the device is where
+// the Mac left it (put_lms_level's pair); and where LMS's level is below the device's range, as low as
+// that goes (as before)
+static void check_heard(const char *what) {
+	unsigned g = lms_level();
+	float want = level_db(g), is = heard_db(), tol = 0.3f + dev->step / 2;
+	if (lv.pair_valid && lv.pair.gain == g) tol += 0.8f;
+	if (!g) {
+		PCHECK(isinf(is) || (!dev->mute_ctl && is <= dev->db_min + tol), "%s: heard at %.2f dB, LMS is silent (device %.2f dB, "
+			   "mute %u, samples %u) (%s)", what, is, dev->db, dev->mute, output.gainL, trail);
+	} else if (want < dev->db_min) {
+		PCHECK(is <= dev->db_min + tol && is >= want - tol, "%s: heard at %.2f dB, LMS at %.2f dB, below the device's %.2f dB (%s)",
+			   what, is, want, dev->db_min, trail);
+	} else {
+		PCHECK(fabsf(is - want) <= tol, "%s: heard at %.2f dB, LMS is at %.2f dB (device %.2f dB, mute %u, samples %u) (%s)", what,
+			   is, want, dev->db, dev->mute, output.gainL, trail);
+	}
+}
+static unsigned writes_at;
+static void unmoved_from_here(void) {
+	writes_at = dev->vol_writes;
+	mutes = 0;
+}
+static void check_untouched(const char *what) {
+	CHECK(dev->vol_writes == writes_at && !mutes, "%s: %u write(s) to the device's volume, muted for %u ms: it is at %.2f dB, mute %u",
+		  what, dev->vol_writes - writes_at, mutes, dev->db, dev->mute);
+}
+static void check_device(const char *what, float db, unsigned soft) {
+	CHECK(fabsf(dev->db - db) < 0.03f && !dev->mute && output.gainL == soft && output.gainR == soft,
+		  "%s: the device at %.2f dB, mute %u, samples %u/%u, not %.2f dB, unmuted, %u", what, dev->db, dev->mute, output.gainL,
+		  output.gainR, db, soft);
+}
+// the fade LMS is at, every 50 ms (its first step is LMS's volume still)
+static void check_fade(const char *what, unsigned ms) {
+	run_ms(15);
+	for (unsigned i = 0; i < ms / 50; i++) {
+		check_heard(what);
+		run_ms(50);
+	}
+	check_heard(what);
+}
+#define VOL_DB(v) level_db(lms_gain_of(v))
+
+// pins Simon's ask: after LMS's pause the device is back at its level, unmuted, shared or exclusive,
+// and stays there through the idle release and the engine's end; LMS's fade is heard as before
+static void a_pause(const char *params, bool exclusive) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, params, 40);
+	check_device("control: playing at LMS's 40", VOL_DB(40), FIXED_ONE);
+	CHECK((d->hog == getpid()) == exclusive, "control: exclusive access");
+	lms_pauses();
+	check_fade("the pause's fade", 400);
+	CHECK(output_state_now() == OUTPUT_STOPPED && !lms.fading, "control: not paused");
+	check_device("paused", VOL_DB(40), 0);
+	unmoved_from_here();
+	run_ms(IDLE_MS + 1000);
+	CHECK(!device_open() && d->hog == -1, "control: the device was not given back");
+	check_untouched("the idle release");
+	check_device("released", VOL_DB(40), 0);
+	stop();
+	check_untouched("the engine's end");
+}
+static void a_pause_puts_the_device_back(void) { a_pause("0:0", false); }
+static void a_pause_in_exclusive_mode_puts_the_device_back(void) { a_pause("0:1", true); }
+
+// pins: a resume leaves the device alone, from silence (lms_resumes checks that) up to LMS's volume in
+// the samples, at full scale again at its end; also after the idle release, where the device is opened
+// part of the way up (_ca_open takes the samples' gain)
+static void a_resume(unsigned paused_ms) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:1", 40);
+	lms_pauses();
+	run_ms(paused_ms);
+	unmoved_from_here();
+	CHECK(device_open() == (paused_ms < IDLE_MS), "control: the device");
+	lms_resumes();
+	for (int i = 0; i < 200 && !device_open(); i++) run_ms(1);
+	CHECK(device_open() && heard_db() < -40, "the device opened with %.1f dB heard, LMS at %.1f dB", heard_db(),
+		  level_db(lms_level()));
+	check_fade("the resume's fade", 400);
+	run_ms(1000);
+	check_untouched("the resume");
+	check_device("resumed", VOL_DB(40), FIXED_ONE);
+	stop();
+}
+static void a_resume_leaves_the_device_alone(void) { a_resume(1000); }
+static void a_resume_after_the_idle_release_starts_silent(void) { a_resume(IDLE_MS + 1000); }
+
+// pins: a stop (no fade), a play after one, a stop from a pause, and the sleep timer's fade (20 s
+// here, on the device as before), whose stop puts the device back, and its power-off
+static void a_stop_or_the_sleep_timer_puts_the_device_back(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	unmoved_from_here();
+	lms_stops();
+	run_ms(1000);
+	lms_play();
+	run_ms(500);
+	check_untouched("a stop and a play");
+	check_device("played after a stop", VOL_DB(40), FIXED_ONE);
+	lms_pauses();
+	run_ms(1000);
+	unmoved_from_here();
+	lms_stops();                              // from a pause: LMS's level is still the fade's 0
+	run_ms(1000);
+	lms_play();
+	run_ms(500);
+	check_untouched("a stop from a pause, and a play");
+	check_device("played after a pause and a stop", VOL_DB(40), FIXED_ONE);
+	em_fade_starts();
+	lms_fade(-20000, NULL);                   // the sleep timer
+	for (int i = 0; i < 19; i++) {
+		run_ms(i ? 1000 : 1015);
+		check_heard("the sleep timer's fade");
+	}
+	run_ms(985);                              // the fade ends as the power-off comes (sleepCommand)
+	CHECK(d->db < -60, "control: the sleep timer's fade is at %.2f dB at its end", d->db);
+	lms_stops();
+	lms_powers_off();
+	check_device("the sleep timer's stop", VOL_DB(40), 0);
+	unmoved_from_here();
+	run_ms(5000);
+	CHECK(!device_open(), "control: the power-off did not close the device");
+	check_untouched("the power-off");
+	lms_play();
+	run_ms(1000);
+	check_untouched("a play after the sleep timer");
+	check_device("played", VOL_DB(40), FIXED_ONE);
+	stop();
+}
+
+// pins: LMS's mute and unmute while playing are the device's, fades and all, as before, and a pause
+// keeps it muted. In a pause, LMS's mute or 0 is kept off the device (the samples carry it) and
+// reaches it when the music starts; a volume above 0 is the device's, as before
+static void a_mute_in_lms(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	lms_muting(true);
+	run_ms(160);
+	CHECK(d->db < -32 && d->db > -60 && !d->mute && output.gainL == FIXED_ONE,
+		  "muting: the device at %.2f dB, mute %u, samples %u: the fade is not on it", d->db, d->mute, output.gainL);
+	run_ms(500);
+	CHECK(d->mute, "muted in LMS: the device is not");
+	lms_pauses();
+	run_ms(1000);
+	CHECK(d->mute, "a pause, muted in LMS: the device was unmuted");
+	lms_resumes();                            // _Resume fades up to the volume, muted or not
+	run_ms(1000);
+	check_heard("resumed, muted in LMS");
+	lms_muting(false);
+	run_ms(1000);
+	check_device("unmuted in LMS", VOL_DB(40), FIXED_ONE);
+	lms_pauses();
+	run_ms(1000);
+	unmoved_from_here();
+	lms_muting(true);
+	run_ms(1000);
+	check_untouched("a mute in a pause");
+	check_heard("muted in a pause");
+	lms_muting(false);                        // its fade up is the device's, as before
+	run_ms(1000);
+	check_device("unmuted in a pause", VOL_DB(40), FIXED_ONE);
+	unmoved_from_here();
+	lms_volume(0);
+	run_ms(500);
+	check_untouched("LMS at 0 in a pause");
+	check_heard("at 0 in a pause");
+	lms_resumes();
+	run_ms(1000);
+	CHECK(d->mute, "LMS at 0, resumed: the device is not muted");
+	lms_volume(40);
+	run_ms(500);
+	check_device("back at 40", VOL_DB(40), FIXED_ONE);
+	lms_pauses();
+	run_ms(1000);
+	lms_volume(0);
+	run_ms(500);
+	lms.mode = LMS_PLAYING;                   // _Resume, its two 0s apart (a busy LMS, a slow network)
+	client_volume(0, true);
+	output_runs();
+	run_ms(50);
+	lms_fade(312.5, NULL);
+	run_ms(500);
+	CHECK(d->mute, "LMS at 0, resumed, its 0s apart: the device is not muted");
+	lms_volume(40);
+	run_ms(500);
+	check_device("back at 40 again", VOL_DB(40), FIXED_ONE);
+	lms_pauses();
+	run_ms(1000);
+	lms_volume(0);
+	run_ms(500);
+	lms_play();
+	run_ms(500);
+	CHECK(d->mute, "LMS at 0, played: the device is not muted");
+	stop();
+}
+
+// pins: a mute of a synced group, from another of its players, while playing: the device fades and is
+// muted, as before
+static void a_groups_mute_reaches_the_device(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	lms_fade(-312.5, lms_muted);              // fade_volume(..., \&_mixer_mute), its mute not set
+	run_ms(1000);
+	CHECK(d->mute && lms.volume <= 0, "the group's mute left the device unmuted (LMS's volume %g)", lms.volume);
+	stop();
+}
+
+// pins: LMS's volume moved in a pause is the device's, and the resume ends at it; one moved in a resume's
+// fade (sent twice, a step once), down or up past the device's level, goes on the device, and the
+// samples are back at full scale
+static void lms_volume_in_a_pause_is_the_devices(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	lms_pauses();
+	run_ms(1000);
+	lms_volume(60);
+	run_ms(50);
+	check_device("LMS's 60 in a pause", VOL_DB(60), FIXED_ONE);
+	unmoved_from_here();
+	lms_resumes();
+	check_fade("the resume's fade", 400);
+	run_ms(500);
+	check_untouched("the resume");
+	check_device("resumed at 60", VOL_DB(60), FIXED_ONE);
+	for (double v = 33; v <= 70; v += 37) {
+		lms_pauses();
+		run_ms(1000);
+		lms_resumes();
+		run_ms(130);
+		lms_volume(v);                        // in the fade: LMS stops it
+		check_heard("a move in the resume's fade");
+		run_ms(1000);
+		check_device("moved in the resume's fade", VOL_DB(v), FIXED_ONE);
+	}
+	lms_pauses();
+	run_ms(1000);
+	lms_resumes();
+	run_ms(130);
+	set_volume(lms_gain_of(10), lms_gain_of(10)); // a lower level, sent once (not by LMS's model)
+	check_device("a lower level in the resume's fade", VOL_DB(10), FIXED_ONE);
+	stop();
+}
+
+// pins: LMS's volume moved in a resume's fade is not heard at the device's old, louder level as the
+// device goes to it: the samples come back to full scale after it
+static float heard_before;
+static void as_the_device_moves(void) {
+	CHECK(heard_db() <= fmaxf(level_db(lms_level()), heard_before) + 0.3f, "as the device goes to %.2f dB: heard at %.1f dB, "
+		  "LMS at %.1f dB", level_being_set, heard_db(), level_db(lms_level()));
+}
+static void a_volume_in_a_resumes_fade_makes_no_blip(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 60);
+	lms_pauses();
+	run_ms(1000);
+	lms_resumes();
+	run_ms(130);
+	heard_before = heard_db();
+	during_next_level_change = as_the_device_moves;
+	lms_volume(33);
+	CHECK(!during_next_level_change, "control: LMS's 33 was not put on the device");
+	run_ms(1000);
+	check_device("moved in the resume's fade", VOL_DB(33), FIXED_ONE);
+	stop();
+}
+
+// pins: a resume's fade that passes -30 dB, where LMS's gains fall by 1% (dBToFixed: 39.1 is 2062, 39.3 and
+// 40 are 2048), is not taken for a volume moved: at the device's level it ends there, and part of the
+// way up to a louder one it goes on
+static void a_resume_by_hand(const double *volumes, unsigned n) { // LMS's fade at these volumes, 50 ms apart
+	lms.mode = LMS_PLAYING;
+	client_volume(0, true);
+	output_runs();
+	for (unsigned i = 0; i < n; i++) {
+		set_volume(lms_gain_of(volumes[i]), lms_gain_of(volumes[i]));
+		run_ms(50);
+	}
+	run_ms(500);
+}
+static void a_resumes_fade_past_lms_level_dip(void) {
+	fdev *d = add_speakers();
+	CHECK(lms_gain_of(39.1) > lms_gain_of(39.3) && lms_gain_of(39.3) == lms_gain_of(40), "control: LMS's gains for 39.1, 39.3 "
+		  "and 40: %u, %u, %u", lms_gain_of(39.1), lms_gain_of(39.3), lms_gain_of(40));
+	lms_player_plays(d, "0:0", 40);
+	lms_pauses();
+	run_ms(1000);
+	unmoved_from_here();
+	a_resume_by_hand((const double[]){ 13, 26, 39.1, 40 }, 4);
+	check_untouched("a resume to 40 past 39.1");
+	check_device("resumed at 40", VOL_DB(40), FIXED_ONE);
+	lms_volume(60);
+	run_ms(1000);
+	lms_pauses();
+	run_ms(1000);
+	unmoved_from_here();
+	a_resume_by_hand((const double[]){ 20, 39.1, 39.3, 50, 60 }, 5);
+	check_untouched("a resume to 60 past 39.1 and 39.3");
+	check_device("resumed at 60", VOL_DB(60), FIXED_ONE);
+	stop();
+}
+
+// pins: a volume set just before a pause is the one put back; a stop in the pause's fade puts it back
+// too, and the fade's steps LMS goes on sending after the stop stay off the device
+static void volume_then_a_pause_or_a_stop(unsigned takes_ms) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	level_takes_ms = takes_ms;
+	lms_volume(60);
+	lms_pauses();
+	run_ms(1000);
+	check_device("60, then a pause", VOL_DB(60), 0);
+	lms_resumes();
+	run_ms(1000);
+	lms_volume(33);
+	run_ms(1000);
+	lms_pauses();
+	run_ms(130);
+	lms_stops();
+	run_ms(1000);
+	CHECK(!lms.fading, "control: LMS's fade did not go on to its end");
+	check_device("a stop in the pause's fade", VOL_DB(33), 0);
+	unmoved_from_here();
+	lms_play();
+	run_ms(1000);
+	check_untouched("played");
+	check_device("played", VOL_DB(33), FIXED_ONE);
+	level_takes_ms = 0;
+	stop();
+}
+static void a_volume_then_a_pause_or_a_stop(void) { volume_then_a_pause_or_a_stop(0); }
+static void a_volume_then_a_pause_on_a_slow_device(void) { volume_then_a_pause_or_a_stop(8); }
+
+// pins: the Mac's slider and mute in a pause are LMS's, as ever, and the device stays where the Mac put
+// it; the resume ends there
+static void the_macs_keys_in_a_pause(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	lms_pauses();
+	run_ms(1000);
+	unmoved_from_here();
+	mac_level(-25.3f);
+	run_ms(500);
+	CHECK(lms.volume == 49, "the Mac's -25.3 dB in a pause: LMS is at %g, not 49", lms.volume);
+	lms_resumes();
+	run_ms(1000);
+	check_untouched("the Mac's move and the resume");
+	check_device("resumed", -25.3f, FIXED_ONE);
+	lms_pauses();
+	run_ms(1000);
+	mac_mute(1);
+	run_ms(1000);
+	CHECK(lms.volume < 0 && d->mute, "the Mac's mute in a pause: LMS at %g, the device's mute %u", lms.volume, d->mute);
+	mac_mute(0);
+	run_ms(1000);
+	CHECK(lms.volume == 49 && !d->mute, "the Mac's unmute: LMS at %g, the device's mute %u", lms.volume, d->mute);
+	stop();
+}
+
+// pins: the Mac's mute key in a pause mutes LMS, whose resume fades up to its volume all the same
+// (_Resume). In 0.5.5 those levels unmuted the device; kept off it now, the one that ends the fade does
+// (put on, though the device was given that level before)
+static void the_macs_mute_then_a_resume_unmutes_as_before(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	lms_pauses();
+	run_ms(2000);
+	mac_mute(true);
+	run_ms(20);
+	CHECK(lms.mute && lms.volume < 0, "control: LMS is not muted (%g, %d)", lms.volume, lms.mute);
+	lms_resumes();
+	run_ms(2000);
+	CHECK(lms.mute && lms_level() == lms_gain_of(-lms.volume), "control: LMS's resume is at %u, mute %d", lms_level(), lms.mute);
+	check_heard("resumed after the Mac's mute");
+	CHECK(!d->mute, "resumed after the Mac's mute: the device is muted");
+	stop();
+}
+
+// pins: an engine started while LMS is paused (the output changed, a setting saved) does not mute the
+// device: LMS's 0 is the samples', and the device keeps its level. At LMS's level (the same device,
+// put back at the pause), the resume is in the samples; at a level of its own (another device), the
+// resume's fade goes on it, as before; either way it ends at LMS's level, the samples at full scale
+static void an_engine_start_in_a_pause(float db, bool lms_level_on_it) {
+	fdev *d = add_speakers();
+	d->db = db;
+	lms.mode = LMS_PAUSED;
+	lms.temp = true;                          // its fade's 0
+	lms_player(d, "0:0", 40);
+	unmoved_from_here();
+	lms_connects();
+	run_ms(500);
+	check_untouched("a connect in a pause");
+	CHECK(!output.gainL, "a connect in a pause: the samples at %u", output.gainL);
+	lms_resumes();
+	check_fade("the resume's fade", 400);
+	run_ms(500);
+	if (lms_level_on_it) CHECK(d->vol_writes - writes_at <= 2 && !mutes, "the resume: %u write(s), muted for %u ms",
+							   d->vol_writes - writes_at, mutes);
+	check_device("resumed", VOL_DB(40), FIXED_ONE);
+	lms_stops();
+	run_ms(1000);
+	check_device("stopped", VOL_DB(40), FIXED_ONE);
+	stop();
+}
+static void an_engine_start_in_a_pause_does_not_mute(void) { an_engine_start_in_a_pause(VOL_DB(40), true); }
+static void an_engine_start_in_a_pause_on_another_level(void) { an_engine_start_in_a_pause(-20, false); }
+
+// pins: a new track chosen in a pause (strm q, LMS's volume, strm s) leaves the device alone; a synced
+// player's short pause (strm p with an interval) is not LMS's: LMS's 0 then is the device's, as before
+static void a_jump_or_a_synced_pause(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	lms_pauses();
+	run_ms(1000);
+	unmoved_from_here();
+	lms_play();
+	run_ms(1000);
+	check_untouched("a jump in a pause");
+	check_device("played", VOL_DB(40), FIXED_ONE);
+	ca_lms_strm('p', 500);
+	run_ms(1000);
+	lms_volume(0);
+	run_ms(500);
+	CHECK(d->mute, "LMS at 0 after a synced pause: the device is not muted");
+	lms_volume(40);
+	run_ms(500);
+	check_device("back at 40", VOL_DB(40), FIXED_ONE);
+	stop();
+}
+
+// pins: LMS pausing in a resume's fade: the fade going down is the device's, and the device is put back
+// at its level
+static void a_pause_in_a_resumes_fade(void) {
+	fdev *d = add_speakers();
+	lms_player_plays(d, "0:0", 40);
+	lms_pauses();
+	run_ms(1000);
+	lms_resumes();
+	run_ms(130);
+	lms_pauses();
+	check_fade("the pause's fade", 400);
+	run_ms(500);
+	check_device("paused", VOL_DB(40), 0);
+	lms_resumes();
+	run_ms(1000);
+	check_device("resumed", VOL_DB(40), FIXED_ONE);
+	stop();
+}
+
+// pins: LMS's balance, one side's gain below the other's, is the device's: put back as it was at a
+// pause, and a resume's fade in the samples is not counted twice
+static void lms_balance_is_kept(void) {
+	fdev *d = add_melomania();
+	lms.balance = -10;                        // the right at 15/25
+	lms_player_plays(d, "0:0", 40);
+	CHECK(ca.last_left == 2048 && ca.last_right == 1228, "control: %u/%u", ca.last_left, ca.last_right);
+	lms_pauses();
+	run_ms(1000);
+	CHECK(ca.last_left == 2048 && ca.last_right == 1228 && !output.gainL && !output.gainR, "paused: %u/%u, samples %u/%u",
+		  ca.last_left, ca.last_right, output.gainL, output.gainR);
+	unmoved_from_here();
+	lms_resumes();
+	run_ms(160);
+	CHECK(output.gainL == output.gainR && output.gainL && output.gainL < FIXED_ONE, "the fade's samples: %u/%u", output.gainL,
+		  output.gainR);
+	run_ms(1000);
+	check_untouched("the resume");
+	CHECK(ca.last_left == 2048 && ca.last_right == 1228 && output.gainL == FIXED_ONE, "resumed: %u/%u, samples %u", ca.last_left,
+		  ca.last_right, output.gainL);
+	stop();
+}
+
+// pins: where LMS's volume is not the device's own, all is as before: software volume (and a DAC with
+// no volume control) carries LMS's level in the samples, so a pause is silence in them; Fixed and
+// LMS's "fixed at 100%" never touch the device. -X puts LMS's level on the device as a linear scalar:
+// a pause puts it back there too
+enum { AS_SOFTWARE, AS_NO_CONTROL, AS_LINEAR, AS_FIXED, AS_LMS_FIXED };
+static void as_before(int kind) {
+	fdev *d = kind == AS_NO_CONTROL ? add_dac() : add_speakers();
+	lms.fixed = kind == AS_LMS_FIXED;
+	lms_player_on(d, kind == AS_FIXED ? "0:0:1:-30" : "0:0", 40, kind != AS_SOFTWARE, kind == AS_LINEAR);
+	lms_connects();
+	run_ms(100);
+	lms_play();
+	run_ms(1000);
+	unsigned playing = output.gainL;
+	float db = d->db;
+	unmoved_from_here();
+	lms_pauses();
+	run_ms(1000);
+	switch (kind) {
+	case AS_SOFTWARE:
+	case AS_NO_CONTROL:
+		CHECK(!output.gainL && d->vol_writes == writes_at, "software volume, paused: samples %u, %u write(s)", output.gainL,
+			  d->vol_writes - writes_at);
+		break;
+	case AS_LINEAR:
+		CHECK(!d->mute && fabsf(d->db - db) < 0.01f && !output.gainL, "-X, paused: the device at %.2f dB, mute %u, samples %u, "
+			  "not back at %.2f dB", d->db, d->mute, output.gainL, db);
+		break;
+	default:
+		check_untouched("paused");
+		CHECK(output.gainL == playing, "paused: samples %u, not %u", output.gainL, playing);
+	}
+	lms_resumes();
+	run_ms(1000);
+	CHECK(output.gainL == playing, "resumed: samples %u, not %u", output.gainL, playing);
+	if (kind == AS_FIXED || kind == AS_LMS_FIXED) check_untouched("resumed");
+	stop();
+}
+static void software_volume_as_before(void) { as_before(AS_SOFTWARE); }
+static void a_dac_with_no_volume_control_as_before(void) { as_before(AS_NO_CONTROL); }
+static void linear_volume_a_pause_puts_the_device_back(void) { as_before(AS_LINEAR); }
+static void fixed_as_before(void) { as_before(AS_FIXED); }
+static void lms_fixed_at_100_as_before(void) { as_before(AS_LMS_FIXED); }
+
+// --- the pause matrix: what LMS, the user and the Mac do, at random, on three devices, shared and
+// exclusive, from playing, paused, stopped and muted. What must hold (pm_run, pm_rest): never louder
+// than before or than LMS's level; a resume from silence; while LMS's own volume stands, a pause, stop
+// or the sleep timer leaves the device at its level, unmuted (the sleep timer's 0 for its last 0.1 s,
+// as before), and a resume, play, reconnect, rest or idle release does not touch it; at rest what is
+// heard is LMS's level, at full scale in the samples when that is LMS's volume, the device muted when
+// LMS is at 0 and playing. And the differential run (diff_pause_volume.sh): the same, with no checks,
+// its device calls written out to compare with an older engine's (em)
+
+enum { PM_PAUSE, PM_RESUME, PM_STOP, PM_PLAY, PM_NEXT, PM_VOLUME, PM_MUTE, PM_UNMUTE, PM_MAC_LEVEL, PM_MAC_MUTE,
+	   PM_MAC_UNMUTE, PM_SLEEP, PM_CONNECT, PM_GROUP_MUTE, PM_REST, PM_LONG, PM_NOPS };
+static const struct { const char *name; unsigned weight; } pm_ops[PM_NOPS] = {
+	{ "pause", 5 }, { "resume", 5 }, { "stop", 1 }, { "play", 2 }, { "next track", 1 }, { "volume", 3 },
+	{ "mute", 1 }, { "unmute", 1 }, { "Mac level", 2 }, { "Mac mute", 1 }, { "Mac unmute", 1 }, { "sleep timer", 1 },
+	{ "reconnect", 1 }, { "group mute", 1 }, { "rest", 2 }, { "idle release", 1 },
+};
+#define PM_DEVS 3
+static const char *pm_dev_name[PM_DEVS] = { "speakers", "Melomania", "a DAC in 2 dB steps with no mute" };
+#define PM_STARTS 4
+static const char *pm_start_name[PM_STARTS] = { "playing", "paused", "stopped", "muted" };
+#define PM_SEEDS 60
+#define PM_DIFF_SEEDS 20
+#define PM_LEN 16                          // what is done in one scenario
+#define PM_MATRIX_N (PM_DEVS * 2 * PM_STARTS * PM_SEEDS)
+#define PM_DIFF_N (PM_DEVS * 2 * PM_STARTS * PM_DIFF_SEEDS)
+
+struct pm { unsigned dev, exclusive, start, seed; bool diff; };
+
+static struct pm pm_scenario(unsigned i, bool diff) {
+	struct pm s = { 0 };
+	unsigned seeds = diff ? PM_DIFF_SEEDS : PM_SEEDS;
+	s.diff = diff;
+	s.seed = i % seeds; i /= seeds;
+	s.start = i % PM_STARTS; i /= PM_STARTS;
+	s.exclusive = i % 2; i /= 2;
+	s.dev = i % PM_DEVS;
+	return s;
+}
+static void pm_describe(const struct pm *s, char *buf, size_t len) {
+	snprintf(buf, len, "%s, %s, from %s, sequence %u", pm_dev_name[s->dev], s->exclusive ? "exclusive" : "shared",
+			 pm_start_name[s->start], s->seed);
+}
+static void pm_matrix_describe(unsigned i, char *buf, size_t len) {
+	struct pm s = pm_scenario(i, false);
+	pm_describe(&s, buf, len);
+}
+static void pm_diff_describe(unsigned i, char *buf, size_t len) {
+	struct pm s = pm_scenario(i, true);
+	pm_describe(&s, buf, len);
+}
+
+static uint32_t pm_seed;
+static unsigned rnd(unsigned n) {          // xorshift32: the same sequence for every build
+	pm_seed ^= pm_seed << 13;
+	pm_seed ^= pm_seed >> 17;
+	pm_seed ^= pm_seed << 5;
+	return pm_seed % n;
+}
+static unsigned pm_pick(void) {
+	unsigned total = 0, r, op;
+	for (op = 0; op < PM_NOPS; op++) total += pm_ops[op].weight;
+	r = rnd(total);
+	for (op = 0; r >= pm_ops[op].weight; op++) r -= pm_ops[op].weight;
+	return op;
+}
+
+static fdev *pm_device(unsigned k) {
+	fdev *d;
+	if (k == 0) return add_speakers();
+	if (k == 1) return add_melomania();
+	d = add_dev("AppleUSBAudioEngine:Test:Steps:1", "Test DAC in steps");
+	d->volume = true;
+	d->step = 2;
+	d->db = -20;
+	default_out = d->id;
+	return d;
+}
+
+// the Mac's keys count as the user's once the engine's own last change has settled (as in 0.5.5)
+static void pm_settled(void) {
+	while (fake_clock_ns(CLOCK_UPTIME_RAW) < atomic_load(&vrec.settle_until)) run_ms(10);
+}
+
+// at rest: what is heard is LMS's level, at full scale in the samples when that is LMS's volume and
+// playing; the device muted when LMS is at 0 and playing, never while its volume stands
+static void pm_rest(void) {
+	run_ms(5000);
+	check_heard("at rest");
+	if (lms.volume > 0) {
+		// the user's mute, which LMS's mute flag holds while its volume stands (a mute cut short)
+		PCHECK(!dev->mute || (dev->user_muted && lms.mute), "at rest, LMS at %g: the device is muted (%s)", lms.volume, trail);
+	} else if (!lms_level() && lms.mode == LMS_PLAYING) {
+		PCHECK(dev->mute_ctl ? dev->mute != 0 : dev->db <= dev->db_min + dev->step, "at rest, playing, LMS at %g: the device is "
+			   "not muted, at %.2f dB (%s)", lms.volume, dev->db, trail);
+	}
+	if (lms.mode == LMS_PLAYING && lms_level() && lms_level() == lms_gain_of(fabs(lms.volume))) {
+		PCHECK(output.gainL == FIXED_ONE && output.gainR == FIXED_ONE, "at rest at LMS's volume, the samples at %u/%u (%s)",
+			   output.gainL, output.gainR, trail);
+	}
+}
+
+static void pm_op(unsigned op) {
+	float db;
+	switch (op) {
+	case PM_PAUSE: lms_pauses(); break;
+	case PM_RESUME: lms_resumes(); break;
+	case PM_STOP: lms_stops(); break;
+	case PM_PLAY:
+		if (lms.volume < 0 || lms.mute) lms_moved(); // _Stream's volume(abs): a mute undone, or left set
+		lms_play();
+		break;
+	case PM_NEXT: lms_next_track(); break;
+	case PM_VOLUME: {
+		double v = rnd(10) ? 1 + rnd(100) : 0;
+		said("to %g", v);
+		lms_volume(v);
+		break;
+	}
+	case PM_MUTE: lms_muting(true); break;
+	case PM_UNMUTE: lms_muting(false); break;
+	case PM_MAC_LEVEL:
+		db = quantise(dev, dev->db_min + rnd((unsigned)(-dev->db_min * 10)) / 10.0f);
+		if (fabsf(db - dev->db) < 1.5f && !dev->mute) break;
+		pm_settled();
+		said("to %.1f dB", db);
+		mac_level(db);
+		break;
+	case PM_MAC_MUTE:
+	case PM_MAC_UNMUTE:
+		if (!dev->mute_ctl || (dev->mute != 0) == (op == PM_MAC_MUTE)) break;
+		// LMS's mute left set by a play or a resume: LMS takes the Mac's mute (`mixer muting 1`) as
+		// done, and the device stays muted by the user, LMS playing; as in 0.5.5, and not this change's
+		if (op == PM_MAC_MUTE && lms.mute) break;
+		pm_settled();
+		mac_mute(op == PM_MAC_MUTE);
+		break;
+	case PM_SLEEP: {
+		unsigned ms = 2000 + rnd(4000);
+		said("%u ms", ms);
+		lms_sleeps(ms);
+		break;
+	}
+	case PM_CONNECT: lms_connects(); break;
+	case PM_GROUP_MUTE:
+		if (lms.mode != LMS_PLAYING) break;
+		lms_moved();
+		lms_fade(-312.5, lms_muted);
+		break;
+	}
+}
+
+static void pm_run(const struct pm *s) {
+	em.on = OLD_ENGINE && s->diff;
+	em.idle = true;
+	pm_seed = 2463534242u ^ (s->seed * 2654435761u) ^ (s->dev << 20) ^ (s->start << 12) ^ (s->exclusive << 4);
+	lms_player(pm_device(s->dev), s->exclusive ? "0:1" : "0:0", 40);
+	lms_connects();
+	run_ms(100);
+	lms_play();
+	run_ms(1000);
+	said("from %s", pm_start_name[s->start]);
+	if (s->start == 1) lms_pauses();
+	if (s->start == 2) lms_stops();
+	if (s->start == 3) lms_muting(true);
+	run_ms(1000);
+	bool on_a_step = false;                // a pause or a stop came in another fade (a group's mute): it can have
+	                                       // put back that fade's last step, until LMS's level comes again
+	for (unsigned k = 0; k < PM_LEN && !failed; k++) {
+		unsigned op = pm_pick(), writes = dev->vol_writes, r;
+		uint64_t at = vt;
+		float db = dev->db;
+		// LMS's volume stands: unmuted, not changed for a while, no fade under way, the device not
+		// muted by the user (LMS's next level above 0 unmutes it, as each level did before)
+		bool watch = !s->diff && lms.volume > 0 && !lms.mute && vt - lms.moved > 1500 && !lms.fading && !dev->mute &&
+					 (lms.mode != LMS_PAUSED || lms.told) && !on_a_step;
+		if (op == PM_PAUSE || op == PM_STOP || op == PM_SLEEP) on_a_step = on_a_step || lms.fading;
+		else if (op == PM_RESUME || op == PM_PLAY || op == PM_NEXT || op == PM_CONNECT) on_a_step = false;
+		said("%s", pm_ops[op].name);
+		mutes = 0;
+		pm_op(op);
+		if (op == PM_REST) {
+			pm_rest();
+		} else if (op == PM_LONG) {
+			run_ms(IDLE_MS + 2000 + rnd(3000));
+		} else {
+			r = rnd(10);
+			run_ms(s->diff ? 1000 + rnd(2000) : r < 3 ? rnd(120) : r < 8 ? 150 + rnd(1850) : 2500 + rnd(2500));
+		}
+		if (!watch || lms.moved >= at || lms.volume <= 0) continue;
+		if (op == PM_PAUSE || op == PM_STOP || op == PM_SLEEP) {
+			PCHECK(mutes <= (op == PM_SLEEP ? 101u : 0u), "%s: the device muted for %u ms (%s)", pm_ops[op].name, mutes, trail);
+			if (!lms.fading && lms.mode != LMS_PLAYING) {
+				PCHECK(fabsf(dev->db - db) < 0.01f && !dev->mute, "%s: the device at %.2f dB, mute %u, not back at %.2f dB (%s)",
+					   pm_ops[op].name, dev->db, dev->mute, db, trail);
+			}
+		} else if (op == PM_RESUME || op == PM_PLAY || op == PM_NEXT || op == PM_CONNECT || op == PM_REST || op == PM_LONG) {
+			PCHECK(dev->vol_writes == writes && !mutes, "%s: %u write(s) to the device's volume, muted for %u ms, now %.2f dB (%s)",
+				   pm_ops[op].name, dev->vol_writes - writes, mutes, dev->db, trail);
+		}
+	}
+	if (lms.mode == LMS_PAUSED) lms_resumes();
+	else if (lms.mode == LMS_STOPPED) lms_play();
+	said("played");
+	pm_rest();
+	stop();
+}
+
+// n scenarios, each in a child of its own, as many at once as the Mac has cores; a child's stderr
+// comes back on a pipe, shown for the first that fail. Returns how many failed.
+static unsigned in_children(unsigned n, void (*child)(unsigned), void (*describe_one)(unsigned, char *, size_t)) {
+	struct { pid_t pid; int fd; unsigned idx; } slot[16] = { { 0 } };
+	long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	unsigned slots = cpus < 2 ? 2 : cpus > 16 ? 16 : (unsigned)cpus, started = 0, done = 0, bad = 0, shown = 0;
+	while (done < n) {
+		for (unsigned k = 0; k < slots && started < n; k++) {
+			int p[2];
+			pid_t c;
+			if (slot[k].pid) continue;
+			if (pipe(p)) break;
+			if ((c = fork()) < 0) {
+				close(p[0]);
+				close(p[1]);
+				break;
+			}
+			if (c == 0) {
+				close(p[0]);
+				dup2(p[1], STDERR_FILENO);
+				alarm(60);
+				child(started);
+				fflush(stderr);
+				_exit(failed);
+			}
+			close(p[1]);
+			slot[k].pid = c;
+			slot[k].fd = p[0];
+			slot[k].idx = started++;
+		}
+		int status;
+		pid_t c = waitpid(-1, &status, 0);
+		if (c <= 0) {
+			usleep(100000);
+			continue;
+		}
+		for (unsigned k = 0; k < slots; k++) {
+			if (slot[k].pid != c) continue;
+			char out[3000], desc[200];
+			ssize_t len = read(slot[k].fd, out, sizeof(out) - 1);
+			close(slot[k].fd);
+			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+				bad++;
+				if (shown++ < 8 || getenv("MATRIX_ALL")) {
+					describe_one(slot[k].idx, desc, sizeof(desc));
+					fprintf(stderr, "    FAILED scenario %u: %s%s\n%.*s", slot[k].idx, desc,
+							WIFSIGNALED(status) ? (WTERMSIG(status) == SIGALRM ? " (hung)" : " (crashed)") : "",
+							len > 0 ? (int)len : 0, out);
+				}
+			}
+			slot[k].pid = 0;
+			done++;
+		}
+	}
+	return bad;
+}
+
+static void pm_matrix_child(unsigned i) {
+	struct pm s = pm_scenario(i, false);
+	level_takes_ms = i % 3 == 2 ? 8 : 0;   // a third of them on a device as slow as a real one
+	pm_run(&s);
+}
+// `PAUSE_ONE=<n> VERBOSE=1 ./test_output_coreaudio "pause: matrix"` replays one, with all it did
+static void pause_matrix(void) {
+	unsigned bad;
+	if (getenv("PAUSE_ONE")) {
+		char desc[200];
+		pm_matrix_describe((unsigned)atoi(getenv("PAUSE_ONE")), desc, sizeof(desc));
+		fprintf(stderr, "    scenario %s: %s\n", getenv("PAUSE_ONE"), desc);
+		pm_matrix_child((unsigned)atoi(getenv("PAUSE_ONE")));
+		return;
+	}
+	bad = in_children(PM_MATRIX_N, pm_matrix_child, pm_matrix_describe);
+	fprintf(stderr, "    pause matrix: %u scenarios, %u failed\n", PM_MATRIX_N, bad);
+	failed = bad != 0;
+}
+
+// the differential: each scenario's device calls and volume reports, to <dir>/<n>.txt
+static const char *diff_dir;
+static void pm_diff_child(unsigned i) {
+	struct pm s = pm_scenario(i, true);
+	char path[1024], desc[200];
+	FILE *f;
+	no_checks = true;
+#if OLD_ENGINE
+	old_engine_strm = em_strm;
+#endif
+	pm_run(&s);
+	pm_describe(&s, desc, sizeof(desc));
+	snprintf(path, sizeof(path), "%s/%03u.txt", diff_dir, i);
+	if ((f = fopen(path, "w"))) {
+		fprintf(f, "%s\n%s\n\n%s", desc, trail, calls);
+		fclose(f);
+	}
+	failed = !f;
+}
+static int pause_differential(const char *dir) {
+	unsigned bad;
+	diff_dir = dir;
+	bad = in_children(PM_DIFF_N, pm_diff_child, pm_diff_describe);
+	printf("pause differential (%s engine): %u scenarios written to %s, %u not\n", OLD_ENGINE ? "an older" : "this", PM_DIFF_N,
+		   dir, bad);
+	return bad != 0;
+}
+
+// ---------------------------------------------------------------------------------------------
 // The scenario matrix
 //
 // Each scenario plays, through LMS's strm commands as slimproto.c runs them: a last track (or
@@ -3344,18 +4626,51 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "the rate delay is not stretched after a flush while buffering", the_rate_delay_is_not_stretched_after_a_flush_while_buffering },
 	{ "a stop during the open leaves no rate delay mark", a_stop_during_the_open_leaves_no_rate_delay_mark },
 	{ "a play after a stop while buffering opens at its own rate", a_play_after_a_stop_while_buffering_opens_at_its_own_rate },
+	{ "pause: a pause puts the device back", a_pause_puts_the_device_back },
+	{ "pause: a pause in exclusive mode puts the device back", a_pause_in_exclusive_mode_puts_the_device_back },
+	{ "pause: a resume leaves the device alone", a_resume_leaves_the_device_alone },
+	{ "pause: a resume after the idle release starts silent", a_resume_after_the_idle_release_starts_silent },
+	{ "pause: a stop or the sleep timer puts the device back", a_stop_or_the_sleep_timer_puts_the_device_back },
+	{ "pause: a mute in LMS", a_mute_in_lms },
+	{ "pause: a group's mute reaches the device", a_groups_mute_reaches_the_device },
+	{ "pause: LMS's volume in a pause is the device's", lms_volume_in_a_pause_is_the_devices },
+	{ "pause: a volume in a resume's fade makes no blip", a_volume_in_a_resumes_fade_makes_no_blip },
+	{ "pause: a resume's fade past LMS's level dip", a_resumes_fade_past_lms_level_dip },
+	{ "pause: a volume then a pause or a stop", a_volume_then_a_pause_or_a_stop },
+	{ "pause: a volume then a pause, the device slow", a_volume_then_a_pause_on_a_slow_device },
+	{ "pause: the Mac's keys in a pause", the_macs_keys_in_a_pause },
+	{ "pause: the Mac's mute, then a resume, unmutes as before", the_macs_mute_then_a_resume_unmutes_as_before },
+	{ "pause: an engine start in a pause does not mute", an_engine_start_in_a_pause_does_not_mute },
+	{ "pause: an engine start in a pause on another level", an_engine_start_in_a_pause_on_another_level },
+	{ "pause: a jump or a synced pause", a_jump_or_a_synced_pause },
+	{ "pause: a pause in a resume's fade", a_pause_in_a_resumes_fade },
+	{ "pause: LMS's balance is kept", lms_balance_is_kept },
+	{ "pause: software volume as before", software_volume_as_before },
+	{ "pause: a DAC with no volume control as before", a_dac_with_no_volume_control_as_before },
+	{ "pause: -X, a pause puts the device back", linear_volume_a_pause_puts_the_device_back },
+	{ "pause: Fixed as before", fixed_as_before },
+	{ "pause: LMS fixed at 100% as before", lms_fixed_at_100_as_before },
+	{ "pause: matrix", pause_matrix },
 	{ "matrix", matrix },
 };
 
+// <words>: the tests whose name contains them; -<name>: all but the one of that name
+static bool chosen(const char *name, int argc, char **argv) {
+	if (argc <= 1) return true;
+	if (argv[1][0] == '-') return strcmp(name, argv[1] + 1) != 0;
+	return strstr(name, argv[1]) != NULL;
+}
+
 int main(int argc, char **argv) {
 	unsigned n = sizeof(tests) / sizeof(tests[0]), passed = 0;
+	if (getenv("PAUSE_DIFF")) return pause_differential(getenv("PAUSE_DIFF")); // scripts/tests/diff_pause_volume.sh
 	for (unsigned i = 0; i < n; i++) {
-		if (argc > 1 && !strstr(tests[i].name, argv[1])) continue;
+		if (!chosen(tests[i].name, argc, argv)) continue;
 		fflush(stdout);
 		pid_t child = fork();
 		int fork_errno = errno;
 		if (child == 0) {
-			alarm(strcmp(tests[i].name, "matrix") ? 20 : 600); // a hang fails the test instead of the suite
+			alarm(strstr(tests[i].name, "matrix") ? 600 : 20); // a hang fails the test instead of the suite
 			tests[i].fn();
 			fflush(stderr);
 			_exit(failed);
@@ -3373,7 +4688,7 @@ int main(int argc, char **argv) {
 		fprintf(stdout, "%s %s%s\n", ok ? "ok    " : "FAILED", tests[i].name, reason);
 	}
 	unsigned ran = 0;
-	for (unsigned i = 0; i < n; i++) ran += argc <= 1 || strstr(tests[i].name, argv[1]) != NULL;
+	for (unsigned i = 0; i < n; i++) ran += chosen(tests[i].name, argc, argv);
 	printf("output_coreaudio: %u tests, %u passed, %u failed\n", ran, passed, ran - passed);
 	printf("result: %s\n", passed == ran && ran > 0 ? "PASS" : "FAIL");
 	return passed == ran && ran > 0 ? 0 : 1;

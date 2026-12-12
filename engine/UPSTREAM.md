@@ -34,7 +34,7 @@ wrote everything, and the AIFC byte order and the chunk pad byte in `pcm.c`:
   - On `__APPLE__`, `PORTAUDIO` is defined only `#if !defined(COREAUDIO)`.
   - `COREAUDIO` is normalised to 0/1 next to the `ALSA` switch.
   - `struct outputstate` gains `ca_reopen` and `volume_fixed`.
-  - Prototypes for `output_coreaudio.c` (`ca_report_format` among them).
+  - Prototypes for `output_coreaudio.c` (`ca_report_format` and `ca_lms_strm` among them).
 - `main.c`
   - Usage text for `-a <f>:<e>:<x>:<h>`, `-V` and `-X`; `-V`/`-X` take no argument here.
   - `" COREAUDIO"` added to the build options.
@@ -48,6 +48,8 @@ wrote everything, and the AIFC byte order and the chunk pad byte in `pcm.c`:
   - `process_audg` sets `output.volume_fixed = !audg->adjust` before `set_volume()`.
   - In the main loop, after `UNLOCK_O`, `ca_report_format()` (DoP or PCM, and the idle release, for
     the agent's menu).
+  - `process_strm` tells the output of LMS's stop (`q`), pause (`p`), resume (`u`) and stream (`s`)
+    with `ca_lms_strm()`, so a pause or a stop does not leave the device muted by LMS's fade.
   - `send_packet` and `sendSETDName` return whether every byte was written (upstream: `void`; the
     other callers still ignore it).
   - `name_from_lms`: set when the `-N` file held a name at start, LMS set one, or the player's name

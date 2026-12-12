@@ -14,9 +14,12 @@
 #                       pushes, following the macOS output, App Transport Security, the server
 #                       choice, agent.log's LMS lines, Now Playing (the setting, which player holds
 #                       the slot, streams, artwork, commands, the cometd feed) and the update notice
-#                       (versions, when a check is due, what a check shows); built outside the repo,
-#                       in the folder scripts/build.sh uses
+#                       (versions, when a check is due, what a check shows); the diagnostics (an error's
+#                       codes from a real refused write, the log lines, the menu's run of diagnose.sh and
+#                       its time limit); built outside the repo, in the folder scripts/build.sh uses
 #   install.sh          the installer in a sandbox with shimmed system tools
+#   diagnose.sh         the diagnostics in a sandbox with shimmed system tools: each folder state
+#                       (writable, read-only, locked, missing) reported, nothing changed or left behind
 #   scratch guard       the planted-bug runners' scratch dir guard (scripts/tests/scratch_guard.sh)
 #                       on hostile paths in a fake repo: never the repo, never a folder it did not make
 # Each suite is judged by its summary line AND its exit code; a suite that dies before its summary
@@ -68,6 +71,7 @@ set --
 SWIFT_BUILD="${LYRIONPLAY_BUILD_DIR:-$HOME/Library/Caches/LyrionPlay-build}/swift"
 suite "swift" 'Test run with [0-9]+ tests? in [0-9]+ suites? passed' swift test --package-path "$ROOT/app" --scratch-path "$SWIFT_BUILD" "$@"
 suite "install.sh" '^result: PASS$' sh "$ROOT/scripts/tests/test_install.sh"
+suite "diagnose.sh" '^result: PASS$' sh "$ROOT/scripts/tests/test_diagnose.sh"
 suite "scratch guard" '^result: PASS$' sh "$ROOT/scripts/tests/test_scratch_guard.sh"
 
 echo "$results"

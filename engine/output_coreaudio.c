@@ -90,7 +90,19 @@ static struct {
 	bool dev_has_volume;        // the output device has a settable volume control
 	bool volume_known;          // an audg has arrived
 	bool volume_pending;        // LMS volume not yet put on the device (it was absent)
-	unsigned last_left, last_right;
+	unsigned last_left, last_right; // with -V, the device's level: LMS's, but for A PAUSE LEAVES THE DEVICE ALONE
+	unsigned lms_left, lms_right;   //   LMS's latest level, which the samples carry the rest of (soft)
+	unsigned soft_left, soft_right; //   the samples' gain with -V: full scale, but for those
+	bool lms_idle;              //   LMS has the player paused or stopped (strm p, strm q; and at the start)
+	bool lms_fading_in;         //   a resume's fade up, in the samples until it reaches the device's level
+	unsigned fade_prev;         //     its last level
+	uint64_t lms_at;            //   when LMS last sent a level
+	uint64_t level_at;          //   when one last went on the device, and when that last changed it
+	uint64_t change_at;
+	unsigned top_left, top_right; // the device's level before LMS's fade down, which a pause or a stop puts back
+	bool level_unsure;          //   the device's level is its own, taken in a pause, and not one of LMS's
+	bool kept_off;              //   a level of LMS's has been kept off the device since it was last put on
+	bool fade_tail;             //   LMS stopped the player mid-fade: the fade's last steps, still coming
 	bool monitor_running;
 	bool monitor_opening;       // the monitor is inside _ca_open: close waits for it (monitor_done)
 	unsigned open_failures;     // opens in a row that failed with the device present
@@ -750,9 +762,151 @@ static void apply_latest(AudioDeviceID dev) {
 	pthread_mutex_unlock(&apply_lock);
 }
 
-void set_volume(unsigned left, unsigned right) {
+// ---------------------------------------------------------------------------------------------
+// A PAUSE LEAVES THE DEVICE ALONE (Simon 2026-12-11: "stop LMS muting volume at pause/stop thats
+// all it has to do"; nothing is asked of LMS)
+//
+// LMS 9.1 pauses with a fade first: _Pause runs fade_volume(-0.3125) and sends the pause (strm p) from
+// the fade's end, a temporary level every 0.05 s down to 0. The sleep timer fades the same way (up to
+// 60 s), then stops (strm q). Each level went on the device, so a pause or a stop left it at 0, muted,
+// after the idle release too and in shared mode. _Resume sends 0, the resume (strm u), then a fade up.
+// So, by LMS's own commands:
+// - a pause or a stop puts back the device's level from before LMS's fade (the top), whose steps come
+//   every 50 ms: the last one to stay LMS_STEADY_NS before them. A level LMS sends twice at once is not
+//   a fade's step but a volume set (or a mute): LMS sends it twice, for its volume pref's change hook
+//   and for the request, and a fade's step once. So one set just before a pause is the top;
+// - while paused or stopped, LMS's 0 is not put on the device: the samples carry it (silence), so a
+//   connect in a pause does not mute it either. Nor are the last steps of a fade a stop came in the
+//   middle of, which LMS goes on sending (the pause's, or the sleep timer's);
+// - a resume leaves the device where it is: LMS's fade up is in the samples (LMS's level over the
+//   device's) until it reaches the device's level, as squeezelite does without a device volume.
+// Anything else, a level while playing or above 0 while paused, goes on the device as before; the
+// first after levels were kept off it unmutes a muted device, as those levels would have (the Mac's
+// mute in a pause, then a resume). Taken in a pause, a device level that is not one of LMS's (another
+// device, or one the Mac moved) is not one a fade ends at: the resume's fade goes on the device.
+#define LMS_STEADY_NS 150000000ULL
+#define LMS_TWICE_NS  5000000ULL
+// LMS's gain is not quite a rising curve: dBToFixed's 8 bits (from -30 dB up) round below the 16 bits
+// just under it, so a fade up falls by up to 1% as it passes -30 dB. A fade up's step within 2% of the
+// last is not a fall, and one within 2% over the device's level is at it
+#define LMS_CURVE_DIP(g) ((g) / 50)
+
+static unsigned louder(unsigned left, unsigned right) { return left > right ? left : right; }
+
+// under LOCK, with -V: the samples carry what of LMS's level the device's does not
+static void _soft_for_lms(void) {
+	unsigned d = louder(ca.last_left, ca.last_right), g = louder(ca.lms_left, ca.lms_right);
+	ca.soft_left = ca.soft_right = !d || g >= d ? FIXED_ONE : (unsigned)((uint64_t)g * FIXED_ONE / d);
+	output.gainL = ca.soft_left;
+	output.gainR = ca.soft_right;
+}
+
+// the samples back at full scale (ca.soft), once the device has LMS's level
+static void samples_full(void) {
+	LOCK;
+	output.gainL = ca.soft_left;
+	output.gainR = ca.soft_right;
+	UNLOCK;
+}
+
+// under LOCK: the device's level is now left/right (the top: see above)
+static void _device_level(unsigned left, unsigned right) {
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	bool same = left == ca.last_left && right == ca.last_right;
+	if (!ca.volume_known) {
+		ca.top_left = left;
+		ca.top_right = right;
+		ca.change_at = now;
+	} else {
+		if (now - ca.level_at >= LMS_STEADY_NS) {
+			ca.top_left = ca.last_left;
+			ca.top_right = ca.last_right;
+		}
+		if (same && now - ca.change_at < LMS_TWICE_NS) {
+			ca.top_left = left;
+			ca.top_right = right;
+		}
+		if (!same) ca.change_at = now;
+	}
+	ca.level_at = now;
+	ca.last_left = left;
+	ca.last_right = right;
+	ca.volume_known = true;
+}
+
+// The engine's first level is LMS's 0 in a pause (a connect, or a start, while paused): the device
+// keeps the level it has, as the gain it stands for, which a resume's fade up then ends at. If no whole
+// volume of LMS's is within 0.05 dB of it (another device, or one the Mac moved), it is not one LMS's
+// fade ends at (level_unsure)
+static void adopt_device_level(AudioDeviceID dev) {
+	struct volctl v;
+	unsigned g = 0;
+	bool unsure = true;
+	float dB;
+	int n;
+	if (dev == kAudioObjectUnknown) dev = find_device(output.device);
+	if (dev == kAudioObjectUnknown) return;
+	find_volume(dev, &v);
+	if (!v.n) return;
+	dB = read_device_db(dev, &v);
+	if (!isinf(dB) && read_device_mute(dev, &v) != 1) {
+		g = (unsigned)lround(65536 * pow(10, dB / 20));
+		for (n = agent_volume(dB) - 1; n <= agent_volume(dB) + 1; n++) {
+			if (lms_gain(n) && fabs(20 * log10(lms_gain(n) / 65536.0) - dB) < 0.05) {
+				g = lms_gain(n);
+				unsure = false;
+			}
+		}
+	}
+	LOCK;
+	if (!ca.volume_known) {
+		_device_level(g, g);
+		ca.level_unsure = unsure;
+		_soft_for_lms();
+	}
+	UNLOCK;
+	LOG_DEBUG("LMS's 0 in a pause: the device kept at %.2f dB%s", dB, unsure ? ", not a level of LMS's" : "");
+}
+
+// LMS's pause (strm p), stop (q), stream (s) and resume (u), from slimproto.c's process_strm
+void ca_lms_strm(char cmd, unsigned interval) {
+	AudioDeviceID dev = kAudioObjectUnknown;
+	bool on, put = false;
+
+	if (cmd == 'p' && interval) return;   // a synced player's short pause, not LMS's
+	LOCK;
+	on = ca.hw_volume && ca.dev_has_volume && !output.volume_fixed && ca.volume_known;
+	if (cmd == 's' || cmd == 'u') {
+		ca.lms_idle = ca.fade_tail = false;
+		ca.fade_prev = louder(ca.lms_left, ca.lms_right);
+		ca.lms_fading_in = cmd == 'u' && on && !ca.level_unsure && ca.fade_prev < louder(ca.last_left, ca.last_right);
+		UNLOCK;
+		return;
+	}
+	// no fade just ended (the level stayed), or it was paused or stopped already: nothing to put back
+	if (on && !ca.lms_idle && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - ca.level_at < LMS_STEADY_NS &&
+		(ca.top_left != ca.last_left || ca.top_right != ca.last_right)) {
+		_device_level(ca.top_left, ca.top_right);
+		_soft_for_lms();
+		dev = ca.dev;
+		if (dev == kAudioObjectUnknown) ca.volume_pending = true;
+		put = true;
+	}
+	ca.fade_tail = !ca.lms_idle && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - ca.lms_at < LMS_STEADY_NS;
+	ca.lms_idle = true;
+	ca.lms_fading_in = false;
+	UNLOCK;
+	if (!put) return;
+	LOG_INFO("LMS %s: the device back at its level from before LMS's fade", cmd == 'p' ? "paused" : "stopped");
+	if (dev == kAudioObjectUnknown) dev = find_device(output.device);
+	if (dev != kAudioObjectUnknown) apply_latest(dev);
+}
+
+static void take_level(unsigned left, unsigned right) {
 	AudioDeviceID dev;
-	bool hw, fixed;
+	bool hw, fixed, adopt, twice, unmute = false, raise = false;
+	unsigned was;
+	uint64_t now;
 
 	atomic_store(&vrec.lms, left || right ? 1 : 0);
 	LOCK;
@@ -766,13 +920,48 @@ void set_volume(unsigned left, unsigned right) {
 		LOG_DEBUG("fixed volume: LMS's level ignored");
 		return;
 	}
-	ca.last_left = left;
-	ca.last_right = right;
-	ca.volume_known = true;
 	hw = ca.hw_volume && ca.dev_has_volume;
 	fixed = output.volume_fixed;
+	now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	twice = left == ca.lms_left && right == ca.lms_right && now - ca.lms_at < LMS_TWICE_NS;
+	was = louder(ca.lms_left, ca.lms_right);
+	if (twice || now - ca.lms_at >= LMS_STEADY_NS || louder(left, right) > was + LMS_CURVE_DIP(was)) ca.fade_tail = false;
+	ca.lms_left = left;
+	ca.lms_right = right;
+	ca.lms_at = now;
+	if (hw && !fixed) {
+		unsigned g = louder(left, right), d = ca.volume_known ? louder(ca.last_left, ca.last_right) : 0;
+		// a resume's fade up ends at the device's level, or by a volume set (sent twice), one going
+		// down, or LMS at 0
+		if (ca.lms_fading_in && g > d && g - d <= LMS_CURVE_DIP(d)) {
+			left = ca.last_left;
+			right = ca.last_right;
+			g = d;
+		}
+		if (ca.lms_fading_in && (g >= d || twice || !g || g + LMS_CURVE_DIP(ca.fade_prev) < ca.fade_prev)) ca.lms_fading_in = false;
+		if (ca.lms_fading_in || ca.fade_tail || (ca.lms_idle && !g && (d || !ca.volume_known))) {
+			unsigned soft;
+			ca.fade_prev = g;
+			ca.kept_off = true;
+			adopt = !ca.volume_known;
+			_soft_for_lms();
+			soft = ca.soft_left;
+			dev = ca.dev;
+			UNLOCK;
+			if (adopt) adopt_device_level(dev);
+			else LOG_DEBUG("LMS's level %u in the samples (%u), the device's kept", g, soft);
+			return;
+		}
+		unmute = ca.kept_off && atomic_load(&vrec.muted) == 1;
+		ca.kept_off = false;
+		ca.level_unsure = false;
+	}
+	_device_level(left, right);
 	if (hw) {
-		output.gainL = output.gainR = FIXED_ONE;
+		// the samples, carrying part of LMS's level, come back to full scale once the device has it
+		raise = ca.soft_left != FIXED_ONE || ca.soft_right != FIXED_ONE;
+		ca.soft_left = ca.soft_right = FIXED_ONE;
+		if (!raise) output.gainL = output.gainR = FIXED_ONE;
 	} else {
 		output.gainL = left;
 		output.gainR = right;
@@ -792,11 +981,36 @@ void set_volume(unsigned left, unsigned right) {
 	// (output_alsa.c's -V sets its mixer to 0 dB here; on a headphone DAC that is full volume.)
 	if (fixed) {
 		LOG_DEBUG("fixed volume: device level left unchanged");
+		if (raise) samples_full();
 		return;
 	}
 	if (dev == kAudioObjectUnknown) dev = find_device(output.device);
-	if (dev == kAudioObjectUnknown) return; // still pending
+	if (dev == kAudioObjectUnknown) {   // still pending
+		if (raise) samples_full();
+		return;
+	}
+	if (unmute) {                         // put on even where it is the level the device was given
+		pthread_mutex_lock(&lv.lock);
+		lv.held_valid = false;
+		pthread_mutex_unlock(&lv.lock);
+	}
 	apply_latest(dev);
+	if (raise) samples_full();
+}
+
+// A level's time is when it was done with, not when it came: a device takes 3 to 8 ms to be given one
+// (measured on an M3's own speakers), on this thread, and the second of two LMS sent at once waits for
+// it. Timed from the first's arrival they were not "at once" (LMS_TWICE_NS), so a volume set just
+// before a pause was taken for a step of its fade, and the pause put back the volume before it.
+void set_volume(unsigned left, unsigned right) {
+	uint64_t now;
+
+	take_level(left, right);
+	now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	LOCK;
+	if (ca.change_at >= ca.lms_at) ca.change_at = now;   // this level changed the device's
+	ca.lms_at = now;
+	UNLOCK;
 }
 
 // -a <f>:<e>:1:<dB>, Fixed on a device with a volume control (the DragonFly): its own volume at the
@@ -1400,7 +1614,10 @@ void _ca_open(void) {
 		ca.rate = rate; // at a pending track's rate, the IOProc marks the delay's switch done (_mark_switch_done)
 		ca.dev_has_volume = v.n > 0;
 		if (ca.hw_volume && ca.dev_has_volume) {
-			output.gainL = output.gainR = FIXED_ONE;
+			// full scale, but in a pause or a resume's fade (A PAUSE LEAVES THE DEVICE ALONE): a
+			// resume after the idle release opens the device mid-fade
+			output.gainL = ca.soft_left;
+			output.gainR = ca.soft_right;
 			apply = ca.volume_known && ca.volume_pending && !output.volume_fixed;
 			watch = !ca.linear_volume;
 		} else if (ca.volume_known) {
@@ -1659,6 +1876,8 @@ void output_init_coreaudio(log_level level, const char *device, unsigned output_
 	ca.hold_db = ca.hold ? (float)atof(h) : 0;
 	ca.hw_volume = hw_volume && !ca.fixed;
 	ca.linear_volume = linear_volume;
+	ca.soft_left = ca.soft_right = FIXED_ONE;
+	ca.lms_idle = true;                   // nothing plays until LMS sends a stream
 
 	// HAL notifications on the HAL's own thread: this process has no run loop
 	AudioObjectPropertyAddress rl = { kAudioHardwarePropertyRunLoop, kAudioObjectPropertyScopeGlobal,

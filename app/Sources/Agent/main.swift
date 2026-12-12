@@ -131,6 +131,10 @@ final class Supervisor {
 	/// started it again; with no retry, a full disk freed or a folder made writable went unseen until a
 	/// setting or a device changed (/code-review 2026-10-15 (8) finding 1)
 	private var identityRetry: DispatchWorkItem?
+	/// the device list and the players waiting for a device, as last logged: a line when either changes
+	/// (DIAGNOSTICS FIRST)
+	private var loggedDevices: [DeviceCaps]?
+	private var loggedWaiting: [String] = []
 	private var identityBackoff: TimeInterval = 1
 	private let engineURL = Paths.executable("squeezelite")
 	private var shuttingDown = false
@@ -218,10 +222,15 @@ final class Supervisor {
 
 	/// settings.json, at the start and at each change: no file gives the defaults; a file that does not
 	/// decode is said and left as it is, and the players keep the settings they have (Settings.Stored)
+	/// Each read is logged with every player on or off, as the menu logs each Save (DIAGNOSTICS FIRST).
 	private func readSettings() {
 		switch Settings.read() {
-		case .current(let read): settings = read
-		case .older, .missing: settings = Settings()
+		case .current(let read):
+			settings = read
+			log("settings read: \(settings.logSummary { playerName($0) })")
+		case .older, .missing:
+			settings = Settings()
+			log("settings read: none saved, the defaults: \(settings.logSummary { playerName($0) })")
 		case .unreadable(let why): log("settings.json cannot be read, left as it is: \(why)")
 		}
 	}
@@ -245,6 +254,10 @@ final class Supervisor {
 	/// that changed or ended before starting any, so two engines never hold one device
 	private func reconcile(_ reason: String) {
 		devices = DeviceCaps.probe(engine: engineURL)
+		if let line = DeviceCaps.logLine(devices, after: loggedDevices) {
+			log("\(reason): audio devices: \(line)")
+			loggedDevices = devices
+		}
 		let on = playersOn
 		let wasDeferred = follow.deferred
 		// nil while *Follow the macOS output* is off, which also ends a wait (OutputFollow)
@@ -302,6 +315,13 @@ final class Supervisor {
 			let options = settings.player(key, device: spec.device)
 			slot.setupProblem = options.volume == .fixed && spec.device.volume != nil && options.heldVolume == nil
 				? "Fixed has no level to hold: choose Fixed again in its settings" : nil
+		}
+		// on, with nothing to play to (its device not connected; Follow with no output): shown in the menu
+		// as "Not connected", and nothing else logged it while nothing stopped (DIAGNOSTICS FIRST)
+		let waiting = on.filter { slots[$0] != nil && plan[$0] == nil }.sorted()
+		if waiting != loggedWaiting {
+			log("\(reason): on, waiting for a device: \(waiting.isEmpty ? "none" : waiting.map(playerName).joined(separator: ", "))")
+			loggedWaiting = waiting
 		}
 		writeStatus()
 	}

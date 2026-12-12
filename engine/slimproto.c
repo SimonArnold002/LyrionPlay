@@ -327,6 +327,9 @@ static void process_strm(u8_t *pkt, int len) {
 		stream_disconnect();
 		sendSTAT("STMf", 0);
 		buf_flush(streambuf);
+#if COREAUDIO
+		ca_lms_strm('q', 0); // LMS stopped: the device's level from before its fade (A PAUSE LEAVES THE DEVICE ALONE)
+#endif
 		break;
 	case 'f': 
 		{
@@ -353,6 +356,9 @@ static void process_strm(u8_t *pkt, int len) {
 			UNLOCK_O;
 			if (!interval) sendSTAT("STMp", 0);
 			LOG_DEBUG("pause interval: %u", interval);
+#if COREAUDIO
+			ca_lms_strm('p', interval);
+#endif
 		}
 		break;
 	case 'a':
@@ -375,6 +381,9 @@ static void process_strm(u8_t *pkt, int len) {
 
 			LOG_DEBUG("unpause at: %u now: %u", jiffies, gettime_ms());
 			sendSTAT("STMr", 0);
+#if COREAUDIO
+			ca_lms_strm('u', 0); // a resume: its fade up in the samples, the device's level kept
+#endif
 		}
 		break;
 	case 's':
@@ -384,6 +393,9 @@ static void process_strm(u8_t *pkt, int len) {
 			in_addr_t ip = (in_addr_t)strm->server_ip; // keep in network byte order
 			u16_t port = strm->server_port; // keep in network byte order
 			if (ip == 0) ip = slimproto_ip; 
+#if COREAUDIO
+			ca_lms_strm('s', 0);
+#endif
 
 			LOG_DEBUG("strm s autostart: %c transition period: %u transition type: %u codec: %c", 
 					  strm->autostart, strm->transition_period, strm->transition_type - '0', strm->format);

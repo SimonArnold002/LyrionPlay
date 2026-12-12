@@ -24,6 +24,8 @@ public enum Paths {
 	public static var oldPlayerName: URL { support.appendingPathComponent("player-name") }
 
 	public static var agentLog: URL { logs.appendingPathComponent("agent.log") }
+	/// the menu app's log: its errors with their codes, each On/Off/Quit, Save, Remove and Diagnostics (MenuLog)
+	public static var menuLog: URL { logs.appendingPathComponent("menu.log") }
 
 	/// a player's folder: its MAC address, name file (and the engine's `name.server` beside it, the
 	/// servers that have named the player) and engine PID

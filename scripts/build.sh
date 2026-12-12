@@ -5,7 +5,7 @@
 #   scripts/build.sh --install  then install it with scripts/install.sh, signed with your own
 #                               certificate, exactly as a user installs a release
 #   scripts/build.sh --release  then make dist/LyrionPlay-<version>.zip: the app, install.sh,
-#                               uninstall.sh, INSTALL.md and INSTALL.html; and
+#                               uninstall.sh, diagnose.sh, INSTALL.md and INSTALL.html; and
 #                               dist/LyrionPlay-<version>-codec-sources.zip, the codec libraries'
 #                               source, which the GPL asks to go out with the app
 # Every user signs LyrionPlay with their own certificate (INSTALL.md), so the build itself is
@@ -116,6 +116,8 @@ cp "$BIN/Agent" "$APP/Contents/MacOS/lyrionplay-agent"
 cp "$ROOT/engine/squeezelite" "$APP/Contents/MacOS/squeezelite"
 iconutil -c icns "$OUT/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/app/Resources/$NAME.svg" "$APP/Contents/Resources/"
+# the menu's Diagnostics runs this copy, as the app (DIAGNOSTICS FIRST); the release zip carries it too
+cp "$ROOT/scripts/diagnose.sh" "$APP/Contents/Resources/diagnose.sh"
 # NOTICES.txt names this version's source tag and codec-sources zip
 sed "s/<version>/$VERSION/g" "$ROOT/app/Resources/NOTICES.txt" > "$APP/Contents/Resources/NOTICES.txt"
 # the full licence text of everything in the app (NOTICES.txt lists them): BSD, MIT and Apache ask a
@@ -198,7 +200,7 @@ SOURCES_README
 	mkdir -p "$DIST"
 	ditto "$APP" "$DIST/$NAME.app"
 	python3 "$ROOT/tools/make_readme_html.py" >/dev/null # the pages, with this version's badge
-	cp "$ROOT/scripts/install.sh" "$ROOT/scripts/uninstall.sh" "$ROOT/INSTALL.md" "$ROOT/INSTALL.html" "$DIST/"
+	cp "$ROOT/scripts/install.sh" "$ROOT/scripts/uninstall.sh" "$ROOT/scripts/diagnose.sh" "$ROOT/INSTALL.md" "$ROOT/INSTALL.html" "$DIST/"
 	ditto -c -k --norsrc --noextattr --keepParent "$DIST" "$DIST.zip" # no ._ files: Mac metadata does not ship
 	echo "release: $DIST.zip ($(du -h "$DIST.zip" | cut -f1))"
 	echo "release: $SOURCES.zip ($(du -h "$SOURCES.zip" | cut -f1)), attach it to the release too"

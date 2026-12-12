@@ -60,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		do {
 			try LaunchAgent.startIfOn(agent: Paths.executable("lyrionplay-agent"))
 		} catch {
-			menuLog("could not start the player: \(error.localizedDescription)")
+			MenuLog.write("could not start the player: \(ErrorText.chain(error))")
 		}
 		UpdateNotice.shared.start()
 	}
@@ -76,10 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 			// launchd stops the player with the session, and the plist starts both again at login.
 			// The marker keeps the agent from reopening the menu in the meantime.
 			try? Data().write(to: MenuPresence.sessionEnding)
-			menuLog("menu app quit: the session is ending (reason \(reason))")
+			MenuLog.write("menu app quit: the session is ending (reason \(reason))")
 			return .terminateNow
 		}
-		if !Self.quitChosen {
+		if Self.quitChosen {
+			MenuLog.write("menu app quit: Quit chosen; stopping the player")
+		} else {
 			// anything other than Quit: logged with its cause, in case something unexpected sends one
 			var cause = "no event"
 			if let event = NSApp.currentEvent {
@@ -89,24 +91,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 				}
 			}
 			if let appleEvent { cause += ", Apple event \(appleEvent.eventID)" }
-			menuLog("menu app quit, not from Quit: \(cause); stopping the player")
+			MenuLog.write("menu app quit, not from Quit: \(cause); stopping the player")
 		}
 		// the agent is stopped before this app exits, so it cannot reopen the menu
 		LaunchAgent.stop()
 		return .terminateNow
-	}
-
-	private func menuLog(_ text: String) {
-		let line = "\(ISO8601DateFormatter().string(from: Date())) [\(getpid())] \(text)\n"
-		try? Paths.createDirectories()
-		let url = Paths.logs.appendingPathComponent("menu.log")
-		if let handle = try? FileHandle(forWritingTo: url) {
-			handle.seekToEndOfFile()
-			handle.write(Data(line.utf8))
-			try? handle.close()
-		} else {
-			try? Data(line.utf8).write(to: url)
-		}
 	}
 }
 
@@ -151,6 +140,8 @@ final class PlayerModel {
 	var confirmRemove: String?
 	var removing: String?
 	var removeNote: String?
+	/// Diagnostics is running (runDiagnostics)
+	var diagnosing = false
 	/// each player's name as LMS has it (its name file), read at every refresh while the Settings
 	/// window is open: a file is nothing the window can observe, so read in the view a rename in LMS
 	/// never showed until it was reopened (live 2026-10-15, 0.4.8: "but not in the app")
@@ -242,6 +233,7 @@ final class PlayerModel {
 		// restart, so the player would never start again.
 		if on, Paths.appBundle.path.contains("/AppTranslocation/") {
 			lastError = "Install LyrionPlay with install.sh first: it is running from a temporary copy."
+			MenuLog.write("could not switch the player on: running from a temporary copy, \(Paths.appBundle.path)")
 			return
 		}
 		do {
@@ -252,10 +244,44 @@ final class PlayerModel {
 				LaunchAgent.turnOff()
 			}
 			lastError = nil
+			MenuLog.write("switched the player \(on ? "on" : "off")")
 		} catch {
 			lastError = error.localizedDescription
+			MenuLog.write("could not switch the player \(on ? "on" : "off"): \(ErrorText.chain(error))")
 		}
 		refresh()
+	}
+
+	/// a player's name for the logs, as the agent logs it: LMS's (its name file), else the one offered
+	func logName(_ key: String, in settings: PlayerCore.Settings) -> String {
+		PlayerIdentity.name(at: Paths.playerName(key))
+			?? PlayerSettings.defaultName(settings.player(key, device: devices.first { $0.uid == key }).name)
+	}
+
+	/// Diagnostics in the menu: the app's copy of diagnose.sh, run as the app; the report shown in
+	/// Finder (DIAGNOSTICS FIRST). It takes about 30 s; the button is off meanwhile.
+	func runDiagnostics() {
+		guard !diagnosing else { return }
+		diagnosing = true
+		MenuLog.write("diagnostics: started")
+		let script = Diagnostics.script
+		Task.detached {
+			let (report, output) = Diagnostics.run(script: script)
+			await MainActor.run {
+				self.diagnosing = false
+				if let report {
+					MenuLog.write("diagnostics: \(report.path)")
+					// an earlier run's failure is over
+					if self.lastError?.hasPrefix("Diagnostics did not finish") == true { self.lastError = nil }
+					NSWorkspace.shared.activateFileViewerSelecting([report])
+				} else {
+					// the whole output in the log; the menu shows its last line: "(exit 127)", "(ended by signal 15, …)"
+					let lines = output.split(whereSeparator: \.isNewline)
+					MenuLog.write("diagnostics failed: \(lines.suffix(5).joined(separator: " | "))")
+					self.lastError = "Diagnostics did not finish \(lines.last.map(String.init) ?? "")"
+				}
+			}
+		}
 	}
 
 	/// what is saved now, for the window to edit (the volume warning compares with it; Revert goes back
@@ -338,12 +364,16 @@ final class PlayerModel {
 		defer { removing = nil }
 		editingPlayer = nil
 		removeNote = nil
+		MenuLog.write("removing \(name) (\(key))")
+		// every way out sets removeNote, which says how it ended
+		defer { MenuLog.write("remove: \(removeNote ?? "ended")") }
 		switch PlayerCore.Settings.read() {
 		case .current(let stored):
 			do {
 				try stored.removing(key).save()
 			} catch {
 				removeNote = "Could not remove \(name): \(error.localizedDescription)"
+				MenuLog.write("could not save the settings for the remove: \(ErrorText.chain(error))")
 				return
 			}
 		case .unreadable:
@@ -401,6 +431,7 @@ final class PlayerModel {
 			guard player.volume == .fixed, player.heldVolume == nil else { continue }
 			lastError = "\(lmsName(row)): Fixed has no level to hold. \(heldNote[row.key]?.text ?? "Choose Fixed again.")"
 			saveError = lastError
+			MenuLog.write("settings not saved: \(lastError ?? "")")
 			return false
 		}
 		do {
@@ -412,12 +443,24 @@ final class PlayerModel {
 			// only a failed save's message: a switch-on error stays, as at Revert (/code-review
 			// 2026-10-12 (6), finding 1)
 			clearSaveError()
+			MenuLog.write("settings saved: \(draft.logSummary { logName($0, in: draft) })")
 			return true
 		} catch {
 			lastError = "Could not save the settings: \(error.localizedDescription)"
 			saveError = lastError
+			MenuLog.write("could not save the settings: \(ErrorText.chain(error))")
 			return false
 		}
+	}
+
+	/// The Settings window closed with edits not saved: its switches change only the draft, and a switch
+	/// shown on but never saved runs nothing (MENU SHOWED NO PLAYER). Both, for the log, when what the
+	/// line shows differs: the server, or a player on or off.
+	func settingsClosed() {
+		settingsOpen = false
+		guard !draft.sameServerAndSwitches(as: settings) else { return }
+		MenuLog.write("Settings closed without saving: \(draft.logSummary { logName($0, in: draft) })"
+			+ " (saved: \(settings.logSummary { logName($0, in: settings) }))")
 	}
 
 	/// back to what is saved, and a failed save's message with it, in the window and in the menu
@@ -467,7 +510,9 @@ struct MenuView: View {
 				}
 			}
 			if let error = model.lastError {
+				// whole, on as many lines as it takes: the panel's width cut it to one line ending in "…"
 				Text(error).font(.caption).foregroundStyle(.red)
+					.fixedSize(horizontal: false, vertical: true)
 			}
 			Divider()
 			HStack {
@@ -476,6 +521,8 @@ struct MenuView: View {
 					NSApp.activate(ignoringOtherApps: true)
 				}
 				Button("Logs") { NSWorkspace.shared.open(Paths.logs) }
+				Button("Diagnostics") { model.runDiagnostics() }
+					.disabled(model.diagnosing)
 				Spacer()
 				Button("Quit") {
 					AppDelegate.quitChosen = true
@@ -624,7 +671,7 @@ struct SettingsView: View {
 			model.reload()
 			model.refresh()
 		}
-		.onDisappear { model.settingsOpen = false }
+		.onDisappear { model.settingsClosed() }
 	}
 }
 
