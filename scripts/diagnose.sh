@@ -142,7 +142,11 @@ if [ -d "$APP" ]; then
 else
 	APP_FACTS="NOT FOUND in /Applications or ~/Applications"
 fi
-if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$CERT\""; then CERT_FACTS="in the keychain"; else CERT_FACTS="NOT in the keychain"; fi
+# the user's own certificate signs only a copy without a Developer ID signature (install.sh keeps that one)
+case "${SIGNER:-}" in
+"Developer ID Application: "*) CERT_FACTS="not used: the app has a Developer ID signature" ;;
+*) if security find-identity -p codesigning 2>/dev/null | grep -qF "\"$CERT\""; then CERT_FACTS="in the keychain"; else CERT_FACTS="NOT in the keychain"; fi ;;
+esac
 if id -Gn | tr ' ' '\n' | grep -qx admin; then ACCOUNT="administrator"; else ACCOUNT="standard (not an administrator)"; fi
 MDM=$(profiles status -type enrollment 2>&1 | tr '\n' ';' | sed 's/;$//;s/;/, /g')
 EXTENSIONS=$(systemextensionsctl list 2>&1 | grep -c '\[activated enabled\]')

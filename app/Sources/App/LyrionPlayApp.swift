@@ -57,17 +57,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 	func applicationDidFinishLaunching(_ notification: Notification) {
 		try? FileManager.default.removeItem(at: MenuPresence.sessionEnding)
-		do {
-			try LaunchAgent.startIfOn(agent: Paths.executable("lyrionplay-agent"))
-		} catch {
+		LaunchAgent.startIfOnAtLaunch(agent: Paths.executable("lyrionplay-agent")) { error in
+			guard let error else { return }
 			MenuLog.write("could not start the player: \(ErrorText.chain(error))")
+			MainActor.assumeIsolated { PlayerModel.shared.lastError = error.localizedDescription }
 		}
-		UpdateNotice.shared.start()
+		Updates.shared.start()
 	}
 
 	func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-	/// A quit is never refused: logout, restart and shutdown need it.
+	/// A session end (logout, restart, shutdown) is never refused, also while a Quit waits for the player or an
+	/// Uninstall is under way.
 	func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
 		let appleEvent = NSAppleEventManager.shared().currentAppleEvent
 		let reason = appleEvent?.paramDescriptor(forKeyword: Self.quitReasonKeyword)?.enumCodeValue
@@ -79,8 +80,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 			MenuLog.write("menu app quit: the session is ending (reason \(reason))")
 			return .terminateNow
 		}
+		// a second Quit while the first waits for the player: the first one ends the app. Checked after the
+		// session end, which is never refused (CODE-REVIEW 2026-12-13 (3) finding 4)
+		if PlayerModel.shared.quitting { return .terminateCancel }
+		// while Uninstall is under way only its own quit is taken: another would end the app before the player's plist
+		// is gone and before the cleanup has started (CODE-REVIEW 2026-12-13 (5) finding 3)
+		if PlayerModel.shared.uninstalling && !PlayerModel.shared.uninstallQuits { return .terminateCancel }
 		if Self.quitChosen {
 			MenuLog.write("menu app quit: Quit chosen; stopping the player")
+		} else if Updates.shared.installing {
+			// stopped before the copy is replaced, and started again by the new copy when it opens
+			MenuLog.write("menu app quit: installing an update; stopping the player")
 		} else {
 			// anything other than Quit: logged with its cause, in case something unexpected sends one
 			var cause = "no event"
@@ -91,11 +101,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 				}
 			}
 			if let appleEvent { cause += ", Apple event \(appleEvent.eventID)" }
-			MenuLog.write("menu app quit, not from Quit: \(cause); stopping the player")
+			MenuLog.write(PlayerModel.shared.uninstalling ? "menu app quit: uninstalling"
+						  : "menu app quit, not from Quit: \(cause); stopping the player")
 		}
-		// the agent is stopped before this app exits, so it cannot reopen the menu
-		LaunchAgent.stop()
-		return .terminateNow
+		// The agent is stopped before this app exits, so it cannot reopen the menu, and after any On or Off still
+		// under way, which would otherwise start it again behind the quit. AppKit's deferred quit: the menu stays
+		// live while launchd stops the player, then the app exits (CODE-REVIEW 2026-12-13 (2) finding 8).
+		PlayerModel.shared.quitting = true
+		// The reply goes through the main RUN LOOP, not the main dispatch queue: while it waits, AppKit runs its loop
+		// inside whatever called terminate, and a quit asked from a main-queue block (Uninstall's, after
+		// LaunchAgent.switchOff) holds the main queue until it returns, so a reply queued there never ran and the app
+		// never exited (live 2026-12-13). A run-loop block runs in that loop's modes whoever asked to quit.
+		LaunchAgent.stopForQuit(deliver: .global(qos: .userInitiated)) {
+			CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+				MainActor.assumeIsolated { NSApp.reply(toApplicationShouldTerminate: true) }
+			}
+			CFRunLoopWakeUp(CFRunLoopGetMain())
+		}
+		return .terminateLater
 	}
 }
 
@@ -119,6 +142,20 @@ final class PlayerModel {
 	static let shared = PlayerModel()
 
 	var isOn = LaunchAgent.isOn
+	/// an On or Off under way (LaunchAgent.switchOn / switchOff, off the main thread): the switch is disabled
+	/// until it is done (CODE-REVIEW 2026-12-13 finding 2)
+	var switching = false
+	/// a Quit waits for the player to stop: the switch is disabled, as an On or Off then would run after the stop
+	/// and be cut short by the app's exit (CODE-REVIEW 2026-12-13 (3) finding 3)
+	var quitting = false
+	/// Uninstall LyrionPlay… asked (the confirmation) and under way
+	var confirmUninstall = false
+	var uninstalling = false
+	/// set by Uninstall just before it quits: the one quit taken while uninstalling
+	var uninstallQuits = false
+	var uninstallError: String?
+	/// an On or Off, a Quit or an Uninstall under way: the switch and Uninstall wait (setOn, uninstall)
+	var busy: Bool { switching || quitting || uninstalling }
 	var status: AgentStatus?
 	/// what settings.json holds, as the Settings window opened on it (reload)
 	var settings = PlayerCore.Settings()
@@ -170,7 +207,7 @@ final class PlayerModel {
 	/// The devices from a running agent (it probes them); else the window's own probe. A status.json
 	/// left by an agent that stopped is not read for them: it lists the devices of that moment.
 	func refresh() {
-		isOn = LaunchAgent.isOn
+		if !switching { isOn = LaunchAgent.isOn }
 		status = AgentStatus.load()
 		if agentReportsDevices, let status, !status.devices.isEmpty { devices = status.devices }
 		// the saved settings, at the server the agent last used, only while the player is on: off, no
@@ -228,26 +265,118 @@ final class PlayerModel {
 	}
 
 	func setOn(_ on: Bool) {
-		// A quarantined copy opened where it was downloaded runs from a temporary read-only path
-		// (App Translocation). The launch agent would record that path, and it is gone after a
-		// restart, so the player would never start again.
-		if on, Paths.appBundle.path.contains("/AppTranslocation/") {
-			lastError = "Install LyrionPlay with install.sh first: it is running from a temporary copy."
-			MenuLog.write("could not switch the player on: running from a temporary copy, \(Paths.appBundle.path)")
-			return
-		}
+		// a copy running from a temporary path is refused by LaunchAgent.turnOn, which says so
+		guard !busy else { return }
 		do {
 			try Paths.createDirectories()
-			if on {
-				try LaunchAgent.turnOn(agent: Paths.executable("lyrionplay-agent"))
-			} else {
-				LaunchAgent.turnOff()
+		} catch {
+			switched(on, failure: error)
+			return
+		}
+		switching = true
+		isOn = on
+		if on {
+			LaunchAgent.switchOn(agent: Paths.executable("lyrionplay-agent")) { error in
+				MainActor.assumeIsolated { self.switched(on, failure: error) }
 			}
+		} else {
+			LaunchAgent.switchOff {
+				MainActor.assumeIsolated { self.switched(on, failure: nil) }
+			}
+		}
+	}
+
+	/// Why Uninstall cannot start now, or nil. Sparkle installs an update that is open or left to install once the app
+	/// quits, and would put LyrionPlay back (CODE-REVIEW 2026-12-13 (4) finding 6, (5) finding 2); a development run,
+	/// a translocated copy or the disk image's copy cannot uninstall itself ((4) 7, (5) 1). Asked when the button is
+	/// clicked, before the confirmation, and again when Uninstall is confirmed.
+	private func uninstallRefusal() -> String? {
+		Updates.shared.pending ? "Install or skip the update first." : Uninstall.refusal(bundle: Paths.appBundle)
+	}
+
+	/// a refusal is logged and shown in an alert: a line under the button could sit below the window's visible part,
+	/// and the click then seemed to do nothing (live 2026-12-13). Shown on the next turn of the main queue, after the
+	/// confirmation has closed: one alert at a time
+	private func refuseUninstall(_ reason: String) {
+		MenuLog.write("uninstall refused: \(reason)")
+		DispatchQueue.main.async { MainActor.assumeIsolated { self.uninstallError = reason } }
+	}
+
+	/// "Uninstall LyrionPlay…": the confirmation, or at once the reason it cannot run
+	func askToUninstall() {
+		if let reason = uninstallRefusal() { refuseUninstall(reason) } else { confirmUninstall = true }
+	}
+
+	/// Uninstall LyrionPlay…: this copy to the Trash first (if that fails, nothing has changed and the alert says why),
+	/// then any other copy, then the player stopped and its plist removed (LaunchAgent.switchOff, after any On or Off
+	/// asked before), then the shell that removes the rest once this app has exited (Uninstall), then the quit.
+	func uninstall() {
+		guard !busy else {
+			MenuLog.write("uninstall not started: " + (uninstalling ? "already under way" : switching ? "the player is switching" : "quitting"))
+			return
+		}
+		if let reason = uninstallRefusal() {
+			refuseUninstall(reason)
+			return
+		}
+		uninstalling = true
+		uninstallError = nil
+		let home = FileManager.default.homeDirectoryForCurrentUser
+		let others = Uninstall.otherCopies(running: Paths.appBundle,
+										   folders: [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications")])
+		MenuLog.write("uninstalling LyrionPlay from \(Paths.appBundle.path)" + (others.isEmpty ? "" : ", and \(others.map(\.path).joined(separator: ", "))"))
+		NSWorkspace.shared.recycle([Paths.appBundle]) { _, error in
+			DispatchQueue.main.async {
+				MainActor.assumeIsolated {
+					if let error {
+						self.uninstalling = false
+						self.uninstallError = "Could not move LyrionPlay to the Trash: \(error.localizedDescription)"
+						MenuLog.write("could not uninstall: \(ErrorText.chain(error))")
+						return
+					}
+					self.recycleOthers(others)
+				}
+			}
+		}
+	}
+
+	/// the other copies, only once this one is in the Trash, so a failed Uninstall leaves every copy where it was
+	/// (CODE-REVIEW 2026-12-13 (5) finding 1); one that cannot be moved is logged, not a reason to stop
+	private func recycleOthers(_ others: [URL]) {
+		guard !others.isEmpty else { stopAndRemove(); return }
+		NSWorkspace.shared.recycle(others) { _, error in
+			if let error { MenuLog.write("could not move another copy to the Trash: \(ErrorText.chain(error))") }
+			DispatchQueue.main.async { MainActor.assumeIsolated { self.stopAndRemove() } }
+		}
+	}
+
+	private func stopAndRemove() {
+		LaunchAgent.switchOff {
+			MainActor.assumeIsolated { self.removeDataAndQuit() }
+		}
+	}
+
+	private func removeDataAndQuit() {
+		let home = FileManager.default.homeDirectoryForCurrentUser
+		if let args = Uninstall.cleanup(pid: getpid(), home: home, paths: Uninstall.dataPaths(home: home),
+										domain: Paths.bundleID) {
+			let shell = Process()
+			shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+			shell.arguments = args
+			do { try shell.run() } catch { MenuLog.write("could not start the uninstall's cleanup: \(ErrorText.chain(error))") }
+		}
+		uninstallQuits = true
+		NSApp.terminate(nil)
+	}
+
+	private func switched(_ on: Bool, failure: Error?) {
+		switching = false
+		if let failure {
+			lastError = failure.localizedDescription
+			MenuLog.write("could not switch the player \(on ? "on" : "off"): \(ErrorText.chain(failure))")
+		} else {
 			lastError = nil
 			MenuLog.write("switched the player \(on ? "on" : "off")")
-		} catch {
-			lastError = error.localizedDescription
-			MenuLog.write("could not switch the player \(on ? "on" : "off"): \(ErrorText.chain(error))")
 		}
 		refresh()
 	}
@@ -489,6 +618,7 @@ struct MenuView: View {
 				Toggle("Player", isOn: Binding(get: { model.isOn }, set: { model.setOn($0) }))
 					.toggleStyle(.switch)
 					.labelsHidden()
+					.disabled(model.busy)
 			}
 			if !model.isOn {
 				Text("The player is off.").foregroundStyle(.secondary)
@@ -528,6 +658,7 @@ struct MenuView: View {
 					AppDelegate.quitChosen = true
 					NSApp.terminate(nil)
 				}
+				.disabled(model.uninstalling)
 			}
 			Text("Quit stops the player too. Both start again at login, or when you open LyrionPlay.")
 				.font(.caption2)
@@ -536,11 +667,12 @@ struct MenuView: View {
 				Text("Version \(AppVersion.version)")
 					.help("Build \(AppVersion.build)")
 					.foregroundStyle(.secondary)
-				// a newer release on GitHub (UPDATE NOTICE): a link to its page, nothing installed
-				if let newer = UpdateNotice.shared.available {
-					Text("·").foregroundStyle(.secondary).accessibilityHidden(true)
-					Link("\(newer) available", destination: UpdateCheck.releasePage)
+				Text("·").foregroundStyle(.secondary).accessibilityHidden(true)
+				// Sparkle's window: the newer version with Install, Skip and Remind Me Later, or "up to date"
+				Button(Updates.shared.available.map { "\($0) available" } ?? "Check for Updates") {
+					Updates.shared.check()
 				}
+				.buttonStyle(.link)
 			}
 			.font(.caption2)
 		}
@@ -634,6 +766,10 @@ struct SettingsView: View {
 					}
 				}
 			}
+			Section {
+				Button("Uninstall LyrionPlay…", role: .destructive) { model.askToUninstall() }
+					.disabled(model.busy || Updates.shared.pending)
+			}
 			if model.settingsUnreadable {
 				Text("settings.json could not be read, so these are the defaults. Save replaces it; the old file is kept as settings-unreadable.json.")
 					.font(.caption).foregroundStyle(.orange)
@@ -659,6 +795,15 @@ struct SettingsView: View {
 		}
 		.formStyle(.grouped)
 		.frame(width: 500)
+		.confirmationDialog("Uninstall LyrionPlay?", isPresented: $model.confirmUninstall, titleVisibility: .visible) {
+			Button("Uninstall", role: .destructive) { model.uninstall() }
+		} message: {
+			Text("LyrionPlay goes to the Trash, and its player, settings and logs are removed.")
+		}
+		.alert(model.uninstallError ?? "", isPresented: Binding(get: { model.uninstallError != nil },
+																set: { if !$0 { model.uninstallError = nil } })) {
+			Button("OK") {}
+		}
 		.sheet(item: Binding(get: { model.rows.first { $0.key == model.editingPlayer } },
 							 set: { model.editingPlayer = $0?.key })) { row in
 			PlayerSettingsView(model: model, row: row)

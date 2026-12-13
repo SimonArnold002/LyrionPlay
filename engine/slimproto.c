@@ -26,6 +26,7 @@
 #include "slimproto.h"
 #if COREAUDIO
 #include <fcntl.h>   // F_FULLFSYNC, for the -N file and its stamp (replace_file)
+#include <netdb.h>   // getaddrinfo, for lookup_server
 #endif
 
 static log_level loglevel;
@@ -1240,6 +1241,35 @@ static void load_player_name(const char *name, const char *namefile) {
 	}
 }
 
+#if COREAUDIO
+// A sleep of `seconds` between connects that ends as soon as the engine is stopped (slimproto_stop): a SIGTERM
+// while LMS was out of reach went into upstream's whole sleep(5), the agent killed the engine after 3 s, and an
+// On meanwhile failed (ON WHILE THE OLD AGENT IS STILL STOPPING)
+static void sleep_while_running(unsigned seconds) {
+	for (unsigned i = 0; i < seconds * 10 && running; i++) usleep(100000);
+}
+
+// The server's address from its name, again after a connect failed, so a move between networks is followed (plex
+// is its Tailscale address away and its LAN address at home; upstream kept the address found at the start until
+// the engine restarted). As server_addr, but with no strtok, which other threads use. 0 when the name gives none.
+static in_addr_t lookup_server(const char *server) {
+	char host[256];
+	struct addrinfo hints, *res = NULL;
+	in_addr_t ip = 0;
+	size_t n = strcspn(server, ":");
+	if (n == 0 || n >= sizeof(host)) return 0;
+	memcpy(host, server, n);
+	host[n] = '\0';
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	if (getaddrinfo(host, NULL, &hints, &res) == 0 && res && res->ai_addr) {
+		ip = ((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr;
+	}
+	if (res) freeaddrinfo(res);
+	return ip;
+}
+#endif
+
 void slimproto(log_level level, char *server, u8_t mac[6], const char *name, const char *namefile, const char *modelname, int maxSampleRate) {
 	struct sockaddr_in serv_addr;
 	static char fixed_cap[FIXED_CAP_LEN], var_cap[VAR_CAP_LEN] = "";
@@ -1248,6 +1278,9 @@ void slimproto(log_level level, char *server, u8_t mac[6], const char *name, con
 	unsigned slimproto_port = 0;
 	in_addr_t previous_server = 0;
 	int i;
+#if COREAUDIO
+	in_addr_t named_ip = 0;   // the address the -s name gave: only that one is looked up again
+#endif
 
 	memset(&status, 0, sizeof(status));
 
@@ -1267,6 +1300,10 @@ void slimproto(log_level level, char *server, u8_t mac[6], const char *name, con
 	if (!slimproto_port) {
 		slimproto_port = PORT;
 	}
+
+#if COREAUDIO
+	if (server) named_ip = slimproto_ip;
+#endif
 
 	load_player_name(name, namefile);
 
@@ -1319,7 +1356,20 @@ void slimproto(log_level level, char *server, u8_t mac[6], const char *name, con
 				LOG_INFO("new server not reachable, reverting to previous server %s:%d", inet_ntoa(serv_addr.sin_addr), ntohs(serv_addr.sin_port));
 			} else {
 				LOG_INFO("unable to connect to server %u", failed_connect);
+#if COREAUDIO
+				sleep_while_running(5);
+				// the server named at the start (-s) is looked up again (lookup_server); not one LMS
+				// switched the player to (serv), which stays as upstream has it
+				if (server && running && slimproto_ip == named_ip) {
+					in_addr_t ip = lookup_server(server);
+					if (ip && ip != slimproto_ip) {
+						slimproto_ip = serv_addr.sin_addr.s_addr = named_ip = ip;
+						LOG_INFO("server %s now at %s", server, inet_ntoa(serv_addr.sin_addr));
+					}
+				}
+#else
 				sleep(5);
+#endif
 			}
 
 			// rediscover server if it was not set at startup

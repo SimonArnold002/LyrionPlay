@@ -33,6 +33,20 @@
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<!-- Updates (Sparkle): the appcast of the newest release, checked once a day without asking first;
+	     an update installs only once the user chooses Install. SUPublicEDKey checks every update was
+	     signed by LyrionPlay's own key (build.sh's release build signs with it). -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/SimonArnold002/LyrionPlay/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>1LYe5mOhvYBDk5rIykU+Sk+Jfj/si14b3JjLYWn1DmU=</string>
+	<!-- never installed without the user: Sparkle allows automatic installs whenever automatic checks are on,
+	     unless this says no (SPUUpdaterSettings currentAllowsAutomaticUpdates), and its window then offers
+	     "Automatically download and install updates" (CODE-REVIEW 2026-12-13 (2) finding 1) -->
+	<key>SUAllowsAutomaticUpdates</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Player engine: squeezelite (GPLv3). App and agent: MIT.</string>
 </dict>

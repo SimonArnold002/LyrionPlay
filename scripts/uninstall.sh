@@ -35,7 +35,8 @@ done
 
 defaults delete "$BUNDLE_ID" 2>/dev/null || true
 for path in "$SUPPORT" "$HOME/Library/Logs/$NAME" "$HOME/Library/Caches/$BUNDLE_ID" \
-	"$HOME/Library/HTTPStorages/$BUNDLE_ID" "$HOME/Library/Preferences/$BUNDLE_ID.plist" \
+	"$HOME/Library/HTTPStorages/$BUNDLE_ID" "$HOME/Library/HTTPStorages/$BUNDLE_ID.binarycookies" \
+	"$HOME/Library/Preferences/$BUNDLE_ID.plist" \
 	"$HOME/Library/Saved Application State/$BUNDLE_ID.savedState"; do
 	if [ -e "$path" ]; then
 		rm -rf "$path"

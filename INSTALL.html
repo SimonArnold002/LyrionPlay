@@ -128,7 +128,7 @@
   <h1>Installing LyrionPlay</h1>
   <p class="tagline">LyrionPlay plays music from your Lyrion Music Server (LMS) on your Mac. LMS sees it as an ordinary squeezelite player.</p>
   <div class="badges">
-    <span class="badge accent">v0.5.5</span>
+    <span class="badge accent">v0.6.0</span>
     <span class="badge">Apple Silicon</span>
     <span class="badge">macOS 14+</span>
     <span class="badge">Bit-perfect</span>
@@ -155,46 +155,20 @@
 <ul>
 <li>A Mac with Apple Silicon (M1 or later) running macOS 14 Sonoma or later.</li>
 <li>Lyrion Music Server on your network.</li>
-<li>An administrator account, to install into Applications. Without one, LyrionPlay installs into the Applications folder in your home folder instead.</li>
+<li>To drag it into Applications on an account that isn't an administrator, an administrator's password.</li>
 </ul>
 </section>
-<section id="why-you-sign-it-yourself">
-<h2>Why you sign it yourself</h2>
-<p>macOS opens an app without complaint only if it is signed by a developer who pays Apple for a certificate. LyrionPlay isn't, so you sign your own copy instead. That takes one command.</p>
-<p>The installer does it for you:</p>
-<ol>
-<li>It creates a code-signing certificate called <strong>LyrionPlay Signing</strong> in your login keychain. It does this the first time only.</li>
-<li>It signs LyrionPlay with that certificate.</li>
-</ol>
-<p>Some things to know about the certificate:</p>
-<ul>
-<li><strong>Its private key never leaves your Mac</strong>, and nobody else's signature is involved.</li>
-<li><strong>It is used only to sign LyrionPlay</strong>, and it lasts ten years.</li>
-<li><strong>It keeps your permissions across updates.</strong> Each new version is signed with the same certificate, so macOS treats it as the same app and keeps the permissions you gave it, such as Local Network.</li>
-<li><strong>macOS lists it as "not trusted".</strong> That is normal: nothing vouches for it except you.</li>
-</ul>
+<section id="signed-and-notarized">
+<h2>Signed and notarized</h2>
+<p>LyrionPlay is signed with its developer's Apple Developer ID and notarized by Apple, so macOS opens it like any other app you download. Every version is signed the same way, so macOS keeps the permissions you gave it, such as Local Network, across updates.</p>
 </section>
 <section id="install">
 <h2>Install</h2>
 <ol>
-<li><strong>Download</strong> <code>LyrionPlay-&lt;version&gt;.zip</code> and double-click it. Finder unzips it into a folder in your Downloads, containing <code>LyrionPlay.app</code>, <code>install.sh</code>, <code>uninstall.sh</code> and this guide.</li>
-<li><strong>Open Terminal.</strong> It's in Applications → Utilities, or press ⌘Space and type <em>Terminal</em>.</li>
-<li><p><strong>Type <code>sh</code> and a space.</strong> Then drag <code>install.sh</code> from the folder into the Terminal window, and press Return. It should look like this:</p>
-<pre><code>sh ~/Downloads/LyrionPlay-&lt;version&gt;/install.sh</code></pre>
-<p>with your version's number in place of <code>&lt;version&gt;</code>.</p>
-<p>Running it through <code>sh</code> means macOS has no reason to block the script itself.</p></li>
-<li><p><strong>Watch it work through its steps.</strong> It takes a few seconds:</p>
-<ol>
-<li>checks your Mac;</li>
-<li>creates your certificate, the first time only;</li>
-<li>copies the app to Applications;</li>
-<li>removes the "downloaded from the internet" flag, which is what would otherwise make macOS block the app;</li>
-<li>signs the app with your certificate;</li>
-<li>installs it;</li>
-<li>opens it.</li>
-</ol>
-<p>If macOS asks for your login password, or asks whether <code>codesign</code> may use the key "LyrionPlay Signing", enter your password and click <strong>Always Allow</strong>.</p></li>
-<li><strong>Look for the icon:</strong> LyrionPlay's play arrow and waveform appears in the menu bar.</li>
+<li><strong>Download</strong> <code>LyrionPlay-&lt;version&gt;.dmg</code> and double-click it. A window opens with LyrionPlay and your Applications folder.</li>
+<li><strong>Drag LyrionPlay onto Applications.</strong></li>
+<li><strong>Open LyrionPlay</strong> from Applications. macOS asks whether to open an app downloaded from the internet: click <strong>Open</strong>.</li>
+<li><strong>Look for the icon:</strong> LyrionPlay's play arrow and waveform appears in the menu bar. You can eject the disk image.</li>
 </ol>
 </section>
 <section id="first-run">
@@ -268,51 +242,20 @@
 </section>
 <section id="updating">
 <h2>Updating</h2>
-<p>When a new version is out, LyrionPlay's menu shows it beside its own version, as a link to the download page.</p>
-<p>Download the new zip and run its <code>install.sh</code> the same way. It:</p>
-<ul>
-<li>finds your existing certificate;</li>
-<li>signs the new version with it;</li>
-<li>swaps it in, restarting the player only if the player itself changed.</li>
-</ul>
+<p>LyrionPlay checks for a new version once a day. When one is out, the menu shows it beside its own version: click <strong>&lt;version&gt; available</strong>, then <strong>Install Update</strong>. LyrionPlay downloads it, checks that it is signed by its developer, installs it and opens again. The player stops for a few seconds while it does. <strong>Check for Updates</strong>, in the same place, checks straight away.</p>
 <p>macOS won't ask for any permission again.</p>
+<p>You can also download the new disk image: quit LyrionPlay from its menu, drag the new one onto Applications, replacing the old one, and open it.</p>
+<p><strong>From a version before 0.6.0:</strong> those versions can't update themselves. Download the 0.6.0 disk image, quit LyrionPlay from its menu, and drag the new one onto Applications, replacing the old one. Because those versions were signed with your own certificate, macOS asks once more whether LyrionPlay may find devices on your local network: click <strong>Allow</strong> both times. Your <strong>LyrionPlay Signing</strong> certificate is no longer used; you can delete it in Keychain Access.</p>
 </section>
 <section id="uninstalling">
 <h2>Uninstalling</h2>
-<pre><code>sh ~/Downloads/LyrionPlay-&lt;version&gt;/uninstall.sh</code></pre>
-<p>This stops the player and removes the app, its background service, its settings and its logs. It keeps your certificate, in case you reinstall. To delete the certificate too, add <code>--remove-certificate</code>.</p>
+<p>In <strong>Settings…</strong>, click <strong>Uninstall LyrionPlay…</strong>, then <strong>Uninstall</strong>. LyrionPlay goes to the Trash, and its player, background service, settings and logs are removed.</p>
+<p>A <strong>LyrionPlay Signing</strong> certificate made by a version before 0.6.0 is kept: you can delete it in Keychain Access.</p>
 <p>Two things it can't remove:</p>
 <ul>
 <li><strong>LMS keeps listing the player</strong> until it forgets it.</li>
 <li><strong>System Settings → Privacy &amp; Security → Local Network may still list</strong> <em>LyrionPlay</em> and <code>lyrionplay-agent</code>. The entries do nothing once the app is gone.</li>
 </ul>
-</section>
-<section id="installing-by-hand-without-the-script">
-<h2>Installing by hand, without the script</h2>
-<ol>
-<li><p><strong>Create the certificate.</strong> Open Keychain Access: press ⌘Space and type <em>Keychain Access</em>. Then, from its menu, choose Keychain Access → Certificate Assistant → <strong>Create a Certificate…</strong> and set:</p>
-<ul>
-<li>Name: <strong>LyrionPlay Signing</strong></li>
-<li>Identity Type: <strong>Self-Signed Root</strong></li>
-<li>Certificate Type: <strong>Code Signing</strong></li>
-</ul>
-<p>Then click Create.</p></li>
-<li><strong>Install the app:</strong> drag <code>LyrionPlay.app</code> into Applications.</li>
-<li><p><strong>Remove the download flag and sign the app.</strong> In Terminal, run these four commands. Signing goes from the inside out: the two helpers first, then the app itself.</p>
-<pre><code>xattr -dr com.apple.quarantine /Applications/LyrionPlay.app
-codesign --force --options runtime -s "LyrionPlay Signing" -i com.crystalgipsy.lyrionplay.squeezelite /Applications/LyrionPlay.app/Contents/MacOS/squeezelite
-codesign --force --options runtime -s "LyrionPlay Signing" -i com.crystalgipsy.lyrionplay.lyrionplay-agent /Applications/LyrionPlay.app/Contents/MacOS/lyrionplay-agent
-codesign --force --options runtime -s "LyrionPlay Signing" /Applications/LyrionPlay.app</code></pre></li>
-<li><strong>Open LyrionPlay</strong> from Applications.</li>
-</ol>
-<p>For an update, quit LyrionPlay from its menu, then repeat steps 2 to 4.</p>
-<h3 id="without-signing-at-all">Without signing at all</h3>
-<p>You can skip signing:</p>
-<ol>
-<li>Drag the app into Applications and open it.</li>
-<li>When macOS refuses to open it, go to System Settings → Privacy &amp; Security and click <strong>Open Anyway</strong>.</li>
-</ol>
-<p>It works, but every update looks like a new app to macOS. You would approve it again, and click Allow on the Local Network prompts again, after each update.</p>
 </section>
 <section id="if-something-goes-wrong">
 <h2>If something goes wrong</h2>
@@ -337,8 +280,9 @@ codesign --force --options runtime -s "LyrionPlay Signing" /Applications/LyrionP
 <h2>Building from source</h2>
 <p>You need Apple's Command Line Tools: run <code>xcode-select --install</code> in Terminal. Then:</p>
 <ul>
-<li><code>scripts/build.sh --install</code> builds LyrionPlay and installs it with your own certificate, exactly as above. The first build downloads and compiles CMake and the audio codec libraries, which takes a while.</li>
-<li><code>scripts/build.sh --release</code> makes the two release zips: the app, and the codec libraries' source.</li>
+<li><code>scripts/build.sh --install</code> builds LyrionPlay and installs it with <code>scripts/install.sh</code>. Without a Developer ID of your own, the installer signs your build with a certificate it makes on your Mac, <strong>LyrionPlay Signing</strong>. The first build downloads and compiles CMake and the audio codec libraries, which takes a while. <code>scripts/uninstall.sh</code> removes it again.</li>
+<li><code>scripts/build.sh --release</code> makes the release, with its disk image: it needs a Developer ID certificate and a <code>notarytool</code> profile, and has the app and the disk image notarized by Apple.</li>
+<li><strong>Install Update</strong> in the menu replaces your own build with the developer's signed release. macOS then asks once more whether LyrionPlay may find devices on your local network.</li>
 <li>Every build first runs the regression suite, <code>scripts/test.sh</code>, and stops if a test fails.</li>
 </ul>
 </section>

@@ -30,3 +30,7 @@ Icon
 
 Menu bar app and background agent
   (c) 2026 CrystalGipsy, MIT licence (LyrionPlay.txt).
+
+Updates
+  Sparkle (https://sparkle-project.org), in Contents/Frameworks: Andy Matuschak, the Sparkle
+  Project and contributors, MIT licence, with the licences of the parts it includes (Sparkle.txt).

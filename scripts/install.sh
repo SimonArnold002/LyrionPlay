@@ -1,16 +1,19 @@
 #!/bin/sh
-# Installs LyrionPlay, signed with YOUR OWN code-signing certificate (INSTALL.md explains why).
+# Installs LyrionPlay. A copy signed by its developer (Developer ID) keeps that signature; any other
+# copy, such as one built from source without a Developer ID, is signed with YOUR OWN code-signing
+# certificate (INSTALL.md explains why).
 #
 #   sh install.sh                    installs the LyrionPlay.app that sits next to this script
 #   sh install.sh <LyrionPlay.app>   installs that copy (scripts/build.sh --install does this)
 #
 # In order:
 #   1. checks this Mac: Apple Silicon, macOS 14 or later
-#   2. the first time only: creates your certificate "LyrionPlay Signing" in your login keychain
+#   2. for a copy not signed by its developer, the first time only: creates your certificate
+#      "LyrionPlay Signing" in your login keychain
 #   3. copies the app next to the installed one, in /Applications (or ~/Applications if you
 #      cannot write to /Applications)
 #   4. removes the download quarantine from the copy
-#   5. signs the copy with your certificate
+#   5. for a copy not signed by its developer: signs it with your certificate
 #   6. swaps it in, restarting the player only if the player itself changed
 #   7. opens LyrionPlay
 #
@@ -52,13 +55,26 @@ identity() {
 		awk -v name="\"$CERT\"" 'index($0, name) { print $2; exit }'
 }
 
-step "2. Your code-signing certificate \"$CERT\""
-ID=$(identity)
-if [ -n "$ID" ]; then
-	echo "   already in your keychain: using it"
+# A Developer ID signature is kept: re-signing would drop Apple's notarization, and every release
+# signed with the same Developer ID keeps the permissions macOS gave the last one (DEVELOPER ID,
+# NOTARIZED, SPARKLE in the repo ledger). Only one that verifies counts.
+DEVELOPER_SIGNED=0
+if codesign -dv --verbose=2 "$SRC" 2>&1 | grep -q '^Authority=Developer ID Application: ' &&
+	codesign --verify --strict "$SRC" 2>/dev/null; then
+	DEVELOPER_SIGNED=1
+fi
+
+if [ $DEVELOPER_SIGNED = 1 ]; then
+	step "2. Code signature"
+	echo "   signed by its developer (Developer ID): your own certificate is not needed"
 else
-	echo "   creating it in your login keychain (only this Mac has its private key)"
-	cat > "$tmp/cert.cnf" <<EOF
+	step "2. Your code-signing certificate \"$CERT\""
+	ID=$(identity)
+	if [ -n "$ID" ]; then
+		echo "   already in your keychain: using it"
+	else
+		echo "   creating it in your login keychain (only this Mac has its private key)"
+		cat > "$tmp/cert.cnf" <<EOF
 [req]
 distinguished_name = dn
 prompt = no
@@ -71,17 +87,18 @@ keyUsage = critical, digitalSignature
 extendedKeyUsage = critical, codeSigning
 subjectKeyIdentifier = hash
 EOF
-	/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -config "$tmp/cert.cnf" \
-		-keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null || fail "openssl could not create the certificate"
-	pass=$(/usr/bin/openssl rand -hex 16)
-	/usr/bin/openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$CERT" \
-		-out "$tmp/cert.p12" -passout "pass:$pass" || fail "openssl could not package the certificate"
-	# -T: codesign may use the key without asking each time
-	security import "$tmp/cert.p12" -k "$KEYCHAIN" -P "$pass" -T /usr/bin/codesign >/dev/null ||
-		fail "the keychain refused the certificate (is it unlocked?)"
-	ID=$(identity)
-	[ -n "$ID" ] || fail "the certificate was imported but the keychain does not list it for code signing"
-	echo "   created; valid for 10 years"
+		/usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 -config "$tmp/cert.cnf" \
+			-keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null || fail "openssl could not create the certificate"
+		pass=$(/usr/bin/openssl rand -hex 16)
+		/usr/bin/openssl pkcs12 -export -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -name "$CERT" \
+			-out "$tmp/cert.p12" -passout "pass:$pass" || fail "openssl could not package the certificate"
+		# -T: codesign may use the key without asking each time
+		security import "$tmp/cert.p12" -k "$KEYCHAIN" -P "$pass" -T /usr/bin/codesign >/dev/null ||
+			fail "the keychain refused the certificate (is it unlocked?)"
+		ID=$(identity)
+		[ -n "$ID" ] || fail "the certificate was imported but the keychain does not list it for code signing"
+		echo "   created; valid for 10 years"
+	fi
 fi
 
 DEST_DIR="${LYRIONPLAY_DEST:-/Applications}"
@@ -100,16 +117,38 @@ step "4. Removing the download quarantine"
 xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null || true
 echo "   done: macOS will not block it at first launch"
 
-step "5. Signing it with your certificate"
-# inside-out: the helper executables, then the bundle (which signs the menu app)
-for exe in squeezelite lyrionplay-agent; do
+if [ $DEVELOPER_SIGNED = 1 ]; then
+	step "5. Checking its signature"
+	codesign --verify --strict "$STAGE" || fail "the signature does not verify"
+	echo "   the developer's signature verifies"
+else
+	step "5. Signing it with your certificate"
+	# inside-out: Sparkle's parts (one by one, never --deep), the helper executables, then the bundle (which
+	# signs the menu app). Signed with your certificate, the menu app loads Sparkle.framework only with library
+	# validation off: the hardened runtime takes a self-signed signature for a team of its own and dyld refused
+	# the framework (CODE-REVIEW 2026-12-13 finding 1); build.sh writes the same entitlement.
+	cat > "$tmp/menu.entitlements" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
+PLIST
+	SPARKLE="$STAGE/Contents/Frameworks/Sparkle.framework"
+	if [ -d "$SPARKLE" ]; then
+		for part in Versions/B/Autoupdate Versions/B/Updater.app ""; do
+			codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$ID" \
+				"$SPARKLE${part:+/$part}" 2>"$tmp/sign.log" || { cat "$tmp/sign.log" >&2; fail "codesign failed"; }
+		done
+	fi
+	for exe in squeezelite lyrionplay-agent; do
+		codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$ID" \
+			-i "$BUNDLE_ID.$exe" "$STAGE/Contents/MacOS/$exe" 2>"$tmp/sign.log" || { cat "$tmp/sign.log" >&2; fail "codesign failed"; }
+	done
 	codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$ID" \
-		-i "$BUNDLE_ID.$exe" "$STAGE/Contents/MacOS/$exe" 2>"$tmp/sign.log" || { cat "$tmp/sign.log" >&2; fail "codesign failed"; }
-done
-codesign --force --options runtime --timestamp=none --keychain "$KEYCHAIN" -s "$ID" "$STAGE" 2>"$tmp/sign.log" ||
-	{ cat "$tmp/sign.log" >&2; fail "codesign failed"; }
-codesign --verify --strict "$STAGE" || fail "the signature does not verify"
-echo "   signed and verified"
+		--entitlements "$tmp/menu.entitlements" "$STAGE" 2>"$tmp/sign.log" ||
+		{ cat "$tmp/sign.log" >&2; fail "codesign failed"; }
+	codesign --verify --strict "$STAGE" || fail "the signature does not verify"
+	echo "   signed and verified"
+fi
 
 step "6. Installing"
 # The player restarts only if its own code changed: restarting it stops whatever is playing. A
@@ -144,6 +183,10 @@ if [ "$NO_START" != 1 ] && launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; the
 		echo "   the player is unchanged: it keeps running"
 	else
 		launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+		# bootout returns while the agent is still stopping its engines; the new app, opened meanwhile, took
+		# it for running and did not start it (ON WHILE THE OLD AGENT IS STILL STOPPING): wait, up to 10 s
+		i=0
+		while launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 		echo "   stopped the old player; it starts again when the app opens"
 	fi
 fi
