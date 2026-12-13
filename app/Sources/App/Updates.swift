@@ -18,12 +18,16 @@ final class Updates: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
 	/// other way, are off). Uninstall waits for it (CODE-REVIEW 2026-12-13 (4) finding 6). `sessionInProgress` does not
 	/// show this (SPUUpdater.h: not while "the installation has been deferred").
 	private(set) var installsAtQuit = false
-	/// an update Sparkle would install when the app quits, so Uninstall waits: one left to install at quit
-	/// (installsAtQuit), or a check or an update window open (`sessionInProgress`, true while "an update is being
+	/// why Uninstall waits for an update, or nil: Sparkle would install one when the app quits, one left to install at
+	/// quit (installsAtQuit), or one open or a check under way (`sessionInProgress`, true while "an update is being
 	/// shown"; Ready to Install installs "if the application terminates on its own", SPUUserDriver.h; CODE-REVIEW
-	/// 2026-12-13 (5) finding 2). Sparkle does not say `sessionInProgress` can be observed: read when the Settings
-	/// window draws, and again when Uninstall is chosen.
-	var pending: Bool { installsAtQuit || controller?.updater.sessionInProgress == true }
+	/// 2026-12-13 (5) finding 2), said as it is (Uninstall.updateRefusal, (6) finding 3). Sparkle does not say
+	/// `sessionInProgress` can be observed: read when the Settings window draws, and again when Uninstall is chosen.
+	var uninstallWait: String? {
+		Uninstall.updateRefusal(installsAtQuit: installsAtQuit, sessionInProgress: controller?.updater.sessionInProgress == true,
+								updateFound: available != nil)
+	}
+	var pending: Bool { uninstallWait != nil }
 	/// set when Sparkle quits the menu to install, so the quit is logged as that
 	@ObservationIgnored private(set) var installing = false
 	@ObservationIgnored private var controller: SPUStandardUpdaterController?

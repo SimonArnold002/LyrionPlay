@@ -8,7 +8,8 @@ cause; then send the one fix this checklist gives for it.
 - **From the build with Diagnostics on:** the user clicks **Diagnostics** in the LyrionPlay menu. It takes about
   30 seconds, then Finder shows the report. This run is the app's own, so it tests what the app may do.
 - **When the menu does not open:** the user runs, in Terminal, the copy inside the app:
-  `sh /Applications/LyrionPlay.app/Contents/Resources/diagnose.sh`. **LyrionPlay 0.5.4 and earlier** have
+  `sh /Applications/LyrionPlay.app/Contents/Resources/diagnose.sh` (a copy kept elsewhere: its folder in place of
+  `/Applications`). **LyrionPlay 0.5.4 and earlier** have
   none: send them `scripts/diagnose.sh` and they run `sh ~/Downloads/diagnose.sh` (wherever they saved it).
   It takes about 30 seconds, shows the report in Finder, and prints its path.
 - **Both runs** help when the launch agent cannot be saved: Terminal writing where the app may not points to
@@ -59,7 +60,7 @@ cases; no user's report has shown one yet.
 | `launchd: not loaded` with the launch agent present | the player was stopped (Quit), or macOS refused to start it | the `system log` section: `backgroundtaskmanagementd` lines about LyrionPlay, or `menu.log`'s On error with `launchctl bootstrap failed`, point to System Settings > General > Login Items & Extensions > Allow in the Background: LyrionPlay on. If `launchctl says disabled`: `launchctl enable gui/$(id -u)/com.crystalgipsy.lyrionplay.agent` |
 | `app: … INVALID`, signed by anyone but `LyrionPlay Signing` or a `Developer ID Application`, or `QUARANTINED` without a Developer ID signature | a copy not installed from the disk image or with `install.sh`, or altered since | reinstall from the disk image |
 | `app: …` signed by a `Developer ID Application` that verifies, `QUARANTINED` | dragged from the disk image: macOS accepts a notarized copy with the flag | nothing: normal |
-| `certificate: … NOT in the keychain` (an app without a Developer ID signature) | the signing certificate was deleted | reinstall with `install.sh` (it makes a new one) |
+| `certificate: … NOT in the keychain` (an app without a Developer ID signature) | the signing certificate was deleted | 0.5.x: install 0.6.0 from the disk image (it needs no certificate); a build from source: `scripts/install.sh` makes a new one |
 | `settings.json: does NOT parse` | the file is damaged | Save in Settings replaces it and keeps the old one as `settings-unreadable.json` |
 | `status.json: updated` well before the report's time while `launchd` says running | the agent is stuck | the `logs` section (`agent.log`) |
 | `status.json: … 0 switched on` with a player switched on in Settings | the switch was not saved (the Settings window's switches change nothing until Save) | the user presses Save; `settings.json` shows what was saved (`"enabled"`) |

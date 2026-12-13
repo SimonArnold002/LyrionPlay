@@ -175,10 +175,12 @@ track gets clipped, add a little silence here.
 
 ## Updating
 
-LyrionPlay checks for a new version once a day. When one is out, the menu shows it beside its own
-version: click **<version> available**, then **Install Update**. LyrionPlay downloads it, checks
-that it is signed by its developer, installs it and opens again. The player stops for a few seconds
-while it does. **Check for Updates**, in the same place, checks straight away.
+LyrionPlay checks for a new version once a day. When one is out, its update window opens, and the
+menu shows it beside its own version: **<version> available** opens the window again. Click
+**Install Update**: LyrionPlay downloads it and checks that it is signed by its developer. Then click
+**Install and Relaunch**: it installs and opens again, and the player stops for a few seconds. If
+you quit LyrionPlay instead, the update installs as it quits. **Check for Updates**, in the same
+place, checks straight away.
 
 macOS won't ask for any permission again.
 
@@ -235,7 +237,7 @@ You need Apple's Command Line Tools: run `xcode-select --install` in Terminal. T
   libraries, which takes a while. `scripts/uninstall.sh` removes it again.
 - `scripts/build.sh --release` makes the release, with its disk image: it needs a Developer ID
   certificate and a `notarytool` profile, and has the app and the disk image notarized by Apple.
-- **Install Update** in the menu replaces your own build with the developer's signed release. macOS
+- **Install Update** in the update window replaces your own build with the developer's signed release. macOS
   then asks once more whether LyrionPlay may find devices on your local network.
 - Every build first runs the regression suite, `scripts/test.sh`, and stops if a test fails.
 

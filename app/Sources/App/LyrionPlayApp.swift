@@ -291,7 +291,7 @@ final class PlayerModel {
 	/// a translocated copy or the disk image's copy cannot uninstall itself ((4) 7, (5) 1). Asked when the button is
 	/// clicked, before the confirmation, and again when Uninstall is confirmed.
 	private func uninstallRefusal() -> String? {
-		Updates.shared.pending ? "Install or skip the update first." : Uninstall.refusal(bundle: Paths.appBundle)
+		Updates.shared.uninstallWait ?? Uninstall.refusal(bundle: Paths.appBundle)
 	}
 
 	/// a refusal is logged and shown in an alert: a line under the button could sit below the window's visible part,

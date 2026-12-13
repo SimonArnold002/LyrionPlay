@@ -19,7 +19,7 @@ ordinary squeezelite player. It lives in your menu bar, and its player runs in t
 | **Now Playing** | The track of the player you choose (by default the one that last started playing) shows in Control Center and on the media keys, which play, pause, skip and seek on it in LMS. |
 | **Menu bar app** | Switch LyrionPlay on and off, see what each player is doing (the server, the device and the rate it plays at, the DSD rate for DoP), and set each player's options. |
 | **Signed and notarized** | Signed with a Developer ID and notarized by Apple, so macOS opens it like any other app. |
-| **Updates itself** | A new version shows in the menu; one click downloads it, checks its signature and installs it. |
+| **Updates itself** | A new version opens its update window and shows in the menu; LyrionPlay downloads it, checks its signature and installs it when you choose. |
 
 ## One player, or one per device
 

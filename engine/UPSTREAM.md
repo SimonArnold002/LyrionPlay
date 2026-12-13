@@ -85,6 +85,12 @@ wrote everything, and the AIFC byte order and the chunk pad byte in `pcm.c`:
     `parse_server_uuid` reads the `E` TLV answer.
   - Upstream's `-n` / `-N` reading moved, unchanged but for the lines above, out of `slimproto()`
     into `load_player_name()`, so `tests/test_slimproto_name.c` can call it.
+  - After a failed connect, `sleep_while_running(5)` in place of upstream's `sleep(5)` (kept as the
+    `#else`): 0.1 s steps that end at `slimproto_stop`, so a stop no longer waits the sleep out. Then
+    the server named with `-s` is looked up again (`lookup_server`: `getaddrinfo`, no `strtok`, which
+    other threads use) while the player is still on the address that name gave (`named_ip`), so a
+    move between networks is followed; a server LMS switched the player to (`serv`) stays as
+    upstream has it. `#include <netdb.h>` for it.
 - `pcm.c`
   - `_check_header`: an AIFC whose COMM names the compression type `sowt` (little-endian PCM, as
     FFmpeg writes 16-bit little-endian AIFF) is read as little-endian (`aifc`); upstream reads every

@@ -11,9 +11,9 @@ LyrionPlay is signed with a Developer ID, notarized by Apple, and updates itself
 - **A disk image to install from.** Open it and drag LyrionPlay onto Applications: no Terminal.
 - **Uninstall from Settings.** **Uninstall LyrionPlay…** moves the app to the Trash and removes its
   player, settings and logs.
-- **Updates from the menu.** LyrionPlay checks once a day; a new version shows beside its own
-  version, and Install Update downloads it, checks its signature and installs it. **Check for
-  Updates** checks straight away.
+- **Updates from the menu.** LyrionPlay checks once a day; a new version opens its update window and
+  shows beside its own version. **Install Update** downloads it and checks its signature, and **Install
+  and Relaunch** installs it. **Check for Updates** checks straight away.
 - **Diagnostics.** The menu's Diagnostics makes one report to send when the player won't switch on
   or start. The app carries `diagnose.sh`, which makes the same report from Terminal.
 
@@ -23,7 +23,7 @@ LyrionPlay is signed with a Developer ID, notarized by Apple, and updates itself
   with *Device's own volume* that fade could stay on the device.
 - **Off and straight back On** no longer fails with "launchctl bootstrap failed: 5".
 - **Moving between networks** (a VPN on or off): the player finds the server at its new address by
-  itself, within about 10 seconds.
+  itself.
 - **The player stops at once** when switched off, even while it can't reach the server.
 
 ## 0.5.4 — 2026-11-26

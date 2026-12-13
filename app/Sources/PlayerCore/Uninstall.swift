@@ -38,6 +38,16 @@ public enum Uninstall {
 			? "Uninstall works only from the installed LyrionPlay." : nil
 	}
 
+	/// Why Uninstall waits for an update, or nil (Updates.uninstallWait): one left to install when the app quits, one
+	/// found (its window, its download, Ready to Install), or a check under way with nothing found yet (also Sparkle's
+	/// "up to date" window, if its session is still open while it shows: not measured). Said as it is: "Install or skip
+	/// the update first." was shown with no update at all (CODE-REVIEW 2026-12-13 (6) finding 3).
+	public static func updateRefusal(installsAtQuit: Bool, sessionInProgress: Bool, updateFound: Bool) -> String? {
+		if installsAtQuit { return "An update is waiting to install." }
+		guard sessionInProgress else { return nil }
+		return updateFound ? "An update is under way." : "An update check is under way."
+	}
+
 	/// The other copies of LyrionPlay to move to the Trash with the running one: a LyrionPlay.app in `folders` (the
 	/// main and the home Applications folder) that is not `running` and is LyrionPlay by its bundle identifier.
 	/// uninstall.sh removed both places; a 0.5.x copy install.sh put in ~/Applications stays there when 0.6.0 is

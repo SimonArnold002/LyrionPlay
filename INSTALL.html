@@ -242,7 +242,7 @@
 </section>
 <section id="updating">
 <h2>Updating</h2>
-<p>LyrionPlay checks for a new version once a day. When one is out, the menu shows it beside its own version: click <strong>&lt;version&gt; available</strong>, then <strong>Install Update</strong>. LyrionPlay downloads it, checks that it is signed by its developer, installs it and opens again. The player stops for a few seconds while it does. <strong>Check for Updates</strong>, in the same place, checks straight away.</p>
+<p>LyrionPlay checks for a new version once a day. When one is out, its update window opens, and the menu shows it beside its own version: <strong>&lt;version&gt; available</strong> opens the window again. Click <strong>Install Update</strong>: LyrionPlay downloads it and checks that it is signed by its developer. Then click <strong>Install and Relaunch</strong>: it installs and opens again, and the player stops for a few seconds. If you quit LyrionPlay instead, the update installs as it quits. <strong>Check for Updates</strong>, in the same place, checks straight away.</p>
 <p>macOS won't ask for any permission again.</p>
 <p>You can also download the new disk image: quit LyrionPlay from its menu, drag the new one onto Applications, replacing the old one, and open it.</p>
 <p><strong>From a version before 0.6.0:</strong> those versions can't update themselves. Download the 0.6.0 disk image, quit LyrionPlay from its menu, and drag the new one onto Applications, replacing the old one. Because those versions were signed with your own certificate, macOS asks once more whether LyrionPlay may find devices on your local network: click <strong>Allow</strong> both times. Your <strong>LyrionPlay Signing</strong> certificate is no longer used; you can delete it in Keychain Access.</p>
@@ -282,7 +282,7 @@
 <ul>
 <li><code>scripts/build.sh --install</code> builds LyrionPlay and installs it with <code>scripts/install.sh</code>. Without a Developer ID of your own, the installer signs your build with a certificate it makes on your Mac, <strong>LyrionPlay Signing</strong>. The first build downloads and compiles CMake and the audio codec libraries, which takes a while. <code>scripts/uninstall.sh</code> removes it again.</li>
 <li><code>scripts/build.sh --release</code> makes the release, with its disk image: it needs a Developer ID certificate and a <code>notarytool</code> profile, and has the app and the disk image notarized by Apple.</li>
-<li><strong>Install Update</strong> in the menu replaces your own build with the developer's signed release. macOS then asks once more whether LyrionPlay may find devices on your local network.</li>
+<li><strong>Install Update</strong> in the update window replaces your own build with the developer's signed release. macOS then asks once more whether LyrionPlay may find devices on your local network.</li>
 <li>Every build first runs the regression suite, <code>scripts/test.sh</code>, and stops if a test fails.</li>
 </ul>
 </section>
