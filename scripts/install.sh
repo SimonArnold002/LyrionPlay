@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs LyrionPlay. A copy signed by its developer (Developer ID) keeps that signature; any other
 # copy, such as one built from source without a Developer ID, is signed with YOUR OWN code-signing
-# certificate (INSTALL.md explains why).
+# certificate.
 #
 #   sh install.sh                    installs the LyrionPlay.app that sits next to this script
 #   sh install.sh <LyrionPlay.app>   installs that copy (scripts/build.sh --install does this)

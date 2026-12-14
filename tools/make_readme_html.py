@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate README.html and INSTALL.html (and the GitHub Pages index.html redirect) from
-README.md and INSTALL.md.
+"""Generate README.html (and the GitHub Pages index.html redirect) from README.md, the one
+user guide (INSTALL.md was folded into it, 2026-12-13).
 
 The fleet's page generator (LMS-Listening-History tools/make_readme_html.py), adapted for
 LyrionPlay. It has the same look: a hero with title, tagline, badges and buttons, then sections
 with a feature-card grid. The colours are Lyrion's green.
 
-- **Zero dependencies.** A focused Markdown converter for the subset the two files use: headings,
+- **Zero dependencies.** A focused Markdown converter for the subset README.md uses: headings,
   paragraphs, bold/italic/code/links, GFM tables, fenced code, blockquotes, and lists. List items
   may wrap over several lines and may hold code blocks or paragraphs; numbered steps keep their
   numbers across them.
@@ -16,13 +16,12 @@ with a feature-card grid. The colours are Lyrion's green.
 - **Screenshots.** An `<img src="docs/images/x.png" width="N" alt="...">` tag (exactly that shape,
   which GitHub shows at width N too) is kept as an image with its relative src, so the page shows
   the file beside it. A paragraph of only such tags is a row of screenshots. Any other HTML is
-  escaped, as before. Keep images out of INSTALL.md: INSTALL.html ships in the zip without them.
-- **Links.** A link to INSTALL.md or README.md becomes the .html page. Any other relative link
-  (engine/UPSTREAM.md, LICENSE) goes to the file on GitHub, so the pages work from GitHub Pages,
-  and from the copy of INSTALL.html in the release zip.
+  escaped, as before.
+- **Links.** A link to README.md becomes the .html page. Any other relative link
+  (engine/UPSTREAM.md, LICENSE) goes to the file on GitHub, so the page works from GitHub Pages.
 
 Run from anywhere:  python3 tools/make_readme_html.py
-scripts/build.sh --release runs it, and ships INSTALL.html in the zip.
+scripts/build.sh --release runs it.
 """
 
 import os
@@ -35,9 +34,7 @@ STATIC_BADGES = ["Apple Silicon", "macOS 14+", "Bit-perfect", "DSD over DoP"]
 # per page: source, output, and the hero's buttons (absolute where the page also ships offline)
 PAGES = [
     ("README.md", "README.html", [("Download latest", RELEASES_URL, "primary"),
-                                  ("Installation", "INSTALL.html", "ghost")]),
-    ("INSTALL.md", "INSTALL.html", [("Download latest", RELEASES_URL, "primary"),
-                                    ("LyrionPlay on GitHub", GITHUB_URL, "ghost")]),
+                                  ("LyrionPlay on GitHub", GITHUB_URL, "ghost")]),
 ]
 
 
